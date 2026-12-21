@@ -5,7 +5,7 @@
 ![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4)
 ![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20%2B%20Direct2D-orange)
 
-An ultra-lightweight native **Rust** Windows Start Menu, **Dynamic Island**, and **desktop AI token management** launcher — **~800 KB** binary, **< 30 MB RAM** (`< 0.1%` on 32 GB), **`0%` idle CPU**, zero WebView2, zero Electron.
+An ultra-lightweight native **Rust** Windows Start Menu, **Dynamic Island**, and **desktop AI token management**, zero WebView2, zero Electron.
 
 ## Why LaunchDeck?
 - **Native Win32 + Direct2D/DirectWrite**: Pure software rendering with zero GPU driver context overhead and zero browser runtime.
