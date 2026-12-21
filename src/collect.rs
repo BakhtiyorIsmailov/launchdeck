@@ -420,8 +420,12 @@ fn parse_claude_reset(s: &str, offset: i64, now: i64) -> Option<i64> {
 /// Claude Code answers `/usage` itself, so this spends no model tokens.
 fn check_claude(account: &str, offset: i64) -> Result<Vec<Reading>, String> {
     let local = expand("%USERPROFILE%\\.local\\bin\\claude.exe");
-    let mut cmd = Command::new(if local.is_file() { local } else { PathBuf::from("claude") });
-    cmd.args(["-p", "/usage", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", ""])
+    let exe = if local.is_file() { local } else { PathBuf::from("claude") };
+    // Run inside `conhost.exe --headless` so Windows 11 Terminal never flashes a popup window.
+    let mut cmd = Command::new("conhost.exe");
+    cmd.arg("--headless")
+        .arg(&exe)
+        .args(["-p", "/usage", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", ""])
         .current_dir(std::env::temp_dir());
     for (key, _) in std::env::vars_os() {
         let k = key.to_string_lossy().to_ascii_uppercase();
@@ -474,8 +478,9 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
     if !home.is_dir() {
         return Err("profile folder is missing".into());
     }
-    let mut cmd = Command::new(exe);
-    cmd.args(["usage", "--json"]);
+    // Run inside `conhost.exe --headless` so `agy.exe` never spawns a visible Windows Terminal popup.
+    let mut cmd = Command::new("conhost.exe");
+    cmd.arg("--headless").arg(&exe).args(["usage", "--json"]);
     let real_home = std::env::var("USERPROFILE").unwrap_or_default();
     if !home.to_string_lossy().eq_ignore_ascii_case(&real_home) {
         // Same switch as the per-account shortcuts: keeps this profile's login in its own folder.
