@@ -60,13 +60,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetClassNameW, GetClientRect, GetCursorPos,
+    GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowLongPtrW,
+    GetWindowRect, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, HWND_TOPMOST, IDC_ARROW,
     IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED,
@@ -77,6 +79,99 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETTINGCHANGE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+type WinEventProc = unsafe extern "system" fn(
+    h_hook: isize,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    id_event_thread: u32,
+    event_time: u32,
+);
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: isize,
+        pfn_win_event_proc: WinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(h_hook: isize) -> i32;
+}
+
+unsafe extern "system" fn win_event_proc(
+    _h_hook: isize,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    position_edge_safe();
+}
+
+/// Returns true when the active foreground window is a fullscreen app, game, video, or presentation.
+fn is_foreground_fullscreen(panel_hwnd: HWND, edge_hwnd: HWND) -> bool {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_PRESENTATION_MODE
+                || state == QUNS_BUSY
+            {
+                return true;
+            }
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_invalid()
+            || fg == panel_hwnd
+            || fg == edge_hwnd
+            || fg == GetDesktopWindow()
+            || fg == GetShellWindow()
+        {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, &mut cls);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            if matches!(
+                name.as_str(),
+                "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(fg, &mut rect).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        // Only hide the primary-monitor Island when the fullscreen window is on the same monitor.
+        let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if hmon != primary_mon {
+            return false;
+        }
+        let mr = mi.rcMonitor;
+        rect.left <= mr.left && rect.top <= mr.top && rect.right >= mr.right && rect.bottom >= mr.bottom
+    }
+}
 
 const WM_TRAYICON: u32 = WM_USER + 10;
 const WM_USAGE_UPDATED: u32 = WM_USER + 11;
@@ -373,7 +468,8 @@ fn register_configured_hotkey(hwnd: HWND, spec: &str) -> String {
 
 fn compute_edge_placement(rt: &mut Runtime) -> EdgePlacement {
     let edge = rt.state.config.general.edge_button;
-    if edge == EdgePosition::Hidden {
+    let hide_for_fs = !rt.state.panel_visible && is_foreground_fullscreen(rt.panel_hwnd, rt.edge_hwnd);
+    if edge == EdgePosition::Hidden || hide_for_fs {
         return EdgePlacement {
             edge_hwnd: rt.edge_hwnd,
             visible: false,
@@ -2000,11 +2096,26 @@ fn main() {
             spawn_usage_fetch(Check::Passive);
         }
 
+        // Event-driven foreground hook (0% idle CPU, no polling): auto-hides Island during fullscreen.
+        let fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            0,
+            win_event_proc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
         // Pure blocking event-driven Win32 loop: 0.00% idle CPU, zero timers, zero polling threads.
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        if fg_hook != 0 {
+            let _ = UnhookWinEvent(fg_hook);
         }
 
         let cleanup = RT.with(|c| c.borrow_mut().take());

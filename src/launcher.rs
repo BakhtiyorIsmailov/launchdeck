@@ -13,7 +13,7 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 fn wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -23,6 +23,17 @@ fn wide_null(s: &str) -> Vec<u16> {
 }
 
 fn shell_exec(hwnd: HWND, verb: &str, file: &str, args: &str, workdir: &str) -> Result<(), String> {
+    shell_exec_show(hwnd, verb, file, args, workdir, SW_SHOWNORMAL)
+}
+
+fn shell_exec_show(
+    hwnd: HWND,
+    verb: &str,
+    file: &str,
+    args: &str,
+    workdir: &str,
+    show: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+) -> Result<(), String> {
     let v = wide_null(verb);
     let f = wide_null(file);
     let a = if args.is_empty() {
@@ -47,7 +58,7 @@ fn shell_exec(hwnd: HWND, verb: &str, file: &str, args: &str, workdir: &str) -> 
             w.as_ref()
                 .map(|b| PCWSTR(b.as_ptr()))
                 .unwrap_or(PCWSTR::null()),
-            SW_SHOWNORMAL,
+            show,
         )
     };
     if (res.0 as isize) <= 32 {
@@ -99,7 +110,16 @@ pub fn launch_item(hwnd: HWND, item: &ItemConfig, terminal_pref: &str) -> Result
             };
             launch_terminal(hwnd, terminal_pref, &cmd, &workdir)
         }
-        ItemKind::App => shell_exec(hwnd, "open", &target, &args, &workdir),
+        ItemKind::App => {
+            let t_low = target.to_ascii_lowercase();
+            let a_low = args.to_ascii_lowercase();
+            // Hide helper wrapper consoles (`cmd /C ...` and `powershell -WindowStyle Hidden ...`).
+            let hide_wrapper = (t_low.ends_with("cmd.exe") && (a_low.contains("/c ") || a_low.starts_with("/c")))
+                || ((t_low.ends_with("powershell.exe") || t_low.ends_with("pwsh.exe"))
+                    && a_low.contains("-windowstyle hidden"));
+            let show = if hide_wrapper { SW_HIDE } else { SW_SHOWNORMAL };
+            shell_exec_show(hwnd, "open", &target, &args, &workdir, show)
+        }
     }
 }
 
