@@ -474,6 +474,46 @@ fn groups_of(root: &Json) -> Option<&[Json]> {
         .and_then(Json::as_array)
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                i += 1;
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != 0x07 {
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == 0x07 {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            if !ch.is_control() || ch == ' ' || ch == '\n' {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
     let exe = if acc.cli.is_empty() {
         expand("%LOCALAPPDATA%\\agy\\bin\\agy.exe")
@@ -484,25 +524,28 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
     if !home.is_dir() {
         return Err("profile folder is missing".into());
     }
-    // Run inside `conhost.exe --headless` so `agy.exe` never spawns a visible Windows Terminal popup.
-    let mut cmd = Command::new("conhost.exe");
-    cmd.arg("--headless").arg(&exe).args(["usage", "--json"]);
+    // Invoke `agy.exe` directly with CREATE_NO_WINDOW (`conhost.exe --headless` drops stdout in GUI-subsystem parents).
+    let mut cmd = Command::new(&exe);
+    cmd.args(["usage", "--json"]);
+    let h = home.to_string_lossy().into_owned();
+    let drive = if h.len() >= 2 && h.is_char_boundary(2) && h.as_bytes()[1] == b':' {
+        (&h[..2], &h[2..])
+    } else {
+        ("C:", h.as_str())
+    };
+    cmd.env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("HOMEDRIVE", drive.0)
+        .env("HOMEPATH", drive.1)
+        .env("LOCALAPPDATA", home.join("AppData\\Local"))
+        .env("APPDATA", home.join("AppData\\Roaming"));
     let real_home = std::env::var("USERPROFILE").unwrap_or_default();
     if !home.to_string_lossy().eq_ignore_ascii_case(&real_home) {
-        // Same switch as the per-account shortcuts: keeps this profile's login in its own folder.
-        let h = home.to_string_lossy().into_owned();
-        let drive = if h.len() >= 2 && h.is_char_boundary(2) && h.as_bytes()[1] == b':' {
-            (&h[..2], &h[2..])
-        } else {
-            ("C:", h.as_str())
-        };
-        cmd.env("USERPROFILE", &home)
-            .env("HOME", &home)
-            .env("HOMEDRIVE", drive.0)
-            .env("HOMEPATH", drive.1)
-            .env("LOCALAPPDATA", home.join("AppData\\Local"))
-            .env("APPDATA", home.join("AppData\\Roaming"))
-            .env("SSH_CONNECTION", "1");
+        // Isolated profile: keeps this profile's login in its own folder.
+        cmd.env("SSH_CONNECTION", "1");
+    } else {
+        // Main profile: never inherit SSH_CONNECTION from a parent IDE or shell.
+        cmd.env_remove("SSH_CONNECTION");
     }
     let (out, err) = run_capture(cmd, Duration::from_secs(45))?;
     // `conhost.exe --headless` prepends/appends VT escape sequences around stdout; extract `{...}`.
@@ -522,7 +565,7 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
             })
         });
     let Some(root) = parsed else {
-        let all = format!("{out} {err}");
+        let all = strip_ansi(&format!("{out} {err}"));
         let low = all.to_ascii_lowercase();
         return Err(if low.contains("please sign in") {
             "not signed in (use its agy Account tile)".into()
@@ -1026,31 +1069,40 @@ fn window_pool(
         }
     }
     let Some(tightest) = pools.values().max_by(|a, b| a.used.total_cmp(&b.used)) else {
-        // If a 5H quota window's reset time has already passed (and an active 7D quota exists for this account),
-        // the new 5H window is cleanly at 100% left instead of misleadingly showing "0 tok".
-        let expired_5h = !weekly
-            && readings.iter().any(|r| {
-                r.account == account
-                    && !r.weekly
-                    && r.reset > 0
-                    && r.reset <= now
-                    && pool_filter.is_none_or(|p| r.pool == p)
-            });
+        // Only treat an expired 5H window as 100% left when we have an active 7D quota AND
+        // no local activity happened after that 5H window's reset time (never fabricate 100% after use!).
+        let expired_reset = (!weekly)
+            .then(|| {
+                readings
+                    .iter()
+                    .filter(|r| {
+                        r.account == account
+                            && !r.weekly
+                            && r.reset > 0
+                            && r.reset <= now
+                            && pool_filter.is_none_or(|p| r.pool == p)
+                    })
+                    .map(|r| r.reset)
+                    .max()
+            })
+            .flatten();
         let active_7d = readings.iter().any(|r| {
             r.account == account
                 && r.weekly
                 && (r.reset == 0 || r.reset > now)
                 && pool_filter.is_none_or(|p| r.pool == p)
         });
-        if expired_5h && active_7d {
-            return WindowUsage {
-                is_quota: true,
-                pct_used: Some(0.0),
-                pct_left: Some(100.0),
-                reset_at: 0,
-                stale: false,
-                ..Default::default()
-            };
+        if let Some(old_reset) = expired_reset {
+            if active_7d && latest <= old_reset {
+                return WindowUsage {
+                    is_quota: true,
+                    pct_used: Some(0.0),
+                    pct_left: Some(100.0),
+                    reset_at: 0,
+                    stale: false,
+                    ..Default::default()
+                };
+            }
         }
         return WindowUsage::default();
     };
