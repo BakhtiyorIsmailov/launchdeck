@@ -1,40 +1,64 @@
 # LaunchDeck
 
-Ultra-lightweight native Rust Windows Start Menu with grouped pages and desktop tool launchers.
+[![Release](https://github.com/BakhtiyorIsmailov/launchdeck/actions/workflows/release.yml/badge.svg)](https://github.com/BakhtiyorIsmailov/launchdeck/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4)
+![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20%2B%20Direct2D-orange)
 
-## Design Goals
-- **Pure Rust + Win32 + Direct2D/DirectWrite (software render target)** — zero WebView2, zero Electron, zero GPU driver context overhead.
-- **0.00% idle CPU** — pure event-driven Win32 `GetMessageW` loop with no timers and no background polling; a short-lived worker thread reads usage when the panel opens.
-- **Tiny RAM footprint** — releases the panel surface and icon bitmap cache whenever the menu is hidden.
+An ultra-lightweight native **Rust** Windows Start Menu & **Dynamic Island** launcher — **~800 KB** binary, **< 30 MB RAM** (`< 0.1%` on 32 GB), **`0%` idle CPU**, zero WebView2, zero Electron.
 
-## Triggers
-1. **Dynamic Island / screen-edge button** (`edge_button = "island" | "left" | "right" | "hidden"`, `panel_anchor = "top-center" | "top-left" | "top-right" | "bottom-left" | "bottom-right" | "center" | "edge"`) — Dynamic Island sits top-center as a compact capsule showing live AI `% left` pills (widens on hover with mini-bars; click to drop the menu underneath). Left/Right edge modes can be dragged vertically to reposition. Right-click for mode switching, Refresh Limits, and Exit.
-2. **Global hotkey** (default: `Alt+Space`, auto-falls back to `Ctrl+Shift+Space` / `Ctrl+Alt+Space` if occupied).
-3. **System tray icon** — left-click to toggle, right-click for Reload Config, Edit `config.toml`, Rescan Installed Apps, Edge position, Start with Windows, and Exit.
+## Why LaunchDeck?
+- **Native Win32 + Direct2D/DirectWrite**: Pure software rendering with zero GPU driver context overhead and zero browser runtime.
+- **0.00% idle CPU**: Event-driven `GetMessageW` loop with no background polling loops or timers.
+- **Tiny memory footprint**: Panel surface and icon cache are released whenever the menu is hidden.
+- **Floating Dynamic Island** (`edge_button = "island"`): Compact `74×28` obsidian capsule at top-center rendered with `UpdateLayeredWindow` (premultiplied ARGB + grayscale AA, zero outer DWM border). Hover to expand live status bars; click to drop the menu underneath.
+- **12 Standard Tool Groups** (`hide_missing = true`): *Tools, Limits, Dev, Research, Office, Web & Comms, System, Design & Media, Data & API, Security, Games, Utilities* — any group with zero installed apps on your PC hides automatically.
+- **Instant Search & All Apps**: Live-scans Windows Start Menu shortcuts alongside your grouped pages.
+- **Built-in Local Usage & Limit Monitor**: Reads local log files incrementally (`usage-files.tsv`, `winsqlite3.dll` cached via `OnceLock`) and lets you right-click any **Limits** card to open its app or CLI directly.
 
-## Keyboard Shortcuts (while open)
-- **Type anywhere** — instant fuzzy-free prefix/substring search across all pages + Start Menu `All Apps`
+## Install
+
+### Option 1 — Download Release
+1. Download `launchdeck-v*-windows-x64.zip` from **[Releases](https://github.com/BakhtiyorIsmailov/launchdeck/releases)**.
+2. Extract it and run:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+See [INSTALL.md](INSTALL.md) for details.
+
+### Option 2 — Build from Source
+Requires Rust (MSVC toolchain) and Visual Studio C++ Build Tools:
+```powershell
+git clone https://github.com/BakhtiyorIsmailov/launchdeck.git
+cd launchdeck
+cargo build --release --locked
+```
+Output: `target\release\launchdeck.exe`. Pass `--hidden` on startup to launch silently to the Dynamic Island and system tray.
+
+## Triggers & Controls
+- **Dynamic Island / edge button** (`edge_button = "island" | "left" | "right" | "hidden"`, `panel_anchor = "top-center" | "top-left" | "top-right" | "bottom-left" | "bottom-right" | "center" | "edge"`). Right-click for mode switching, **Refresh Limits**, **Start with Windows**, and **Exit**.
+- **Global hotkey**: Default `Alt+Space` (falls back to `Ctrl+Shift+Space` / `Ctrl+Alt+Space` if occupied).
+- **System tray icon**: Left-click to toggle, right-click for Reload Config, Edit `config.toml`, Rescan Apps, **Start with Windows**, and Exit.
+
+### Keyboard Shortcuts (while open)
+- **Type anywhere** — instant search across all pages + Start Menu `All Apps`
 - `Ctrl+1` .. `Ctrl+9` — switch pages directly
 - `Tab` / `Shift+Tab` — cycle pages
 - `↑` / `↓` / `←` / `→` — move card selection
 - `Enter` — launch selected card
-- `PageUp` / `PageDown` or mouse wheel — scroll
-- `Ctrl+Backspace` — clear search
-- `Esc` — clear search, or hide the menu
-
-## Usage and limits
-The **Limits** page shows 5-hour and weekly limits (Claude Code, Codex, Antigravity) and token use for other local tools. It reads local logs and runs the official `claude` and `agy` commands; it never reads credentials. `agy` runs only when you click a card or **Check limits now**. Accounts are listed under `[monitor]` in `config.toml`.
+- `PageUp` / `PageDown` / mouse wheel — scroll
+- `Ctrl+Backspace` — clear search · `Esc` — clear search or hide
 
 ## Configuration (`config.toml`)
 - Portable lookup: `<exe_dir>\config.toml` → repo root `config.toml` → `%APPDATA%\LaunchDeck\config.toml`.
-- Supports environment variable expansion (`%LOCALAPPDATA%`, `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`, `%APPDATA%`, `%USERPROFILE%`).
-- Item kinds: `app`, `cli` (opens in Windows Terminal / PowerShell / cmd), `uwp` (`shell:AppsFolder\...`), `url`, and `system` (`builtin:explorer`, `builtin:terminal`, `builtin:settings`, `builtin:taskmgr`, `builtin:control`, `builtin:lock`).
-- Right-click any tile to **Launch**, **Pin/Unpin**, **Run as Administrator**, **Open File Location**, or **Copy Launch Command**.
-- Note: pinning a tile or switching edge button settings rewrites `config.toml` cleanly via TOML serialization.
+- Expands `%LOCALAPPDATA%`, `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`, `%APPDATA%`, and `%USERPROFILE%`.
+- Item kinds: `app`, `cli`, `uwp` (`shell:AppsFolder\...`), `url`, and `system` (`builtin:explorer`, `builtin:terminal`, `builtin:settings`, `builtin:taskmgr`, `builtin:control`, `builtin:lock`).
+- Atomic saves (`.tmp` + `sync_all()` + `MoveFileExW` retry) with automatic backup to `config.toml.corrupt` if a manual edit fails to parse.
 
-## Build
-```powershell
-cargo build --release
-```
-Output: `target\release\launchdeck.exe` (keep `config.toml` beside the exe for portable mode, or let it auto-create `%APPDATA%\LaunchDeck\config.toml`).
-Pass `--hidden` on startup to launch silently into the tray and edge button without opening the panel immediately.
+## Privacy & Security
+- **Zero telemetry, zero analytics, zero network calls** from LaunchDeck itself.
+- **Never reads credentials, cookies, or Windows Credential Manager entries.**
+- **Unsigned binary notice**: Release binaries are built publicly via [GitHub Actions](.github/workflows/release.yml) with `SHA256SUMS.txt`. Because the executable is not code-signed, Windows SmartScreen or Smart App Control may warn on first run — you can verify the SHA-256 hash or build from source in one command.
+
+## License
+[MIT](LICENSE) © 2026 Bakhtiyor Ismailov
