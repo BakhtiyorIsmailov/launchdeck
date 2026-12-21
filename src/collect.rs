@@ -421,11 +421,9 @@ fn parse_claude_reset(s: &str, offset: i64, now: i64) -> Option<i64> {
 fn check_claude(account: &str, offset: i64) -> Result<Vec<Reading>, String> {
     let local = expand("%USERPROFILE%\\.local\\bin\\claude.exe");
     let exe = if local.is_file() { local } else { PathBuf::from("claude") };
-    // Run inside `conhost.exe --headless` so Windows 11 Terminal never flashes a popup window.
-    let mut cmd = Command::new("conhost.exe");
-    cmd.arg("--headless")
-        .arg(&exe)
-        .args(["-p", "/usage", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", ""])
+    // Run `claude.exe` directly with CREATE_NO_WINDOW (conhost --headless swallows its piped stdout).
+    let mut cmd = Command::new(&exe);
+    cmd.args(["-p", "/usage", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", ""])
         .current_dir(std::env::temp_dir());
     for (key, _) in std::env::vars_os() {
         let k = key.to_string_lossy().to_ascii_uppercase();
@@ -436,13 +434,21 @@ fn check_claude(account: &str, offset: i64) -> Result<Vec<Reading>, String> {
     let (out, _) = run_capture(cmd, Duration::from_secs(45))?;
     let now = now_secs();
     let mut found = Vec::new();
-    for line in out.lines() {
-        let (weekly, rest) = if let Some(r) = line.strip_prefix("Current session: ") {
-            (false, r)
-        } else if let Some(r) = line.strip_prefix("Current week (all models): ") {
-            (true, r)
-        } else {
+    // Match by substring because `claude -p /usage` may omit newlines between sections.
+    for (weekly, marker) in [
+        (false, "Current session: "),
+        (true, "Current week (all models): "),
+    ] {
+        let Some(pos) = out.find(marker) else {
             continue;
+        };
+        let rest = &out[pos + marker.len()..];
+        // Bound `rest` to this section so 5H never borrows 7D's "resets ..." timestamp.
+        let rest = rest.split('\n').next().unwrap_or(rest);
+        let rest = if !weekly {
+            rest.split("Current week").next().unwrap_or(rest)
+        } else {
+            rest.split("What's contributing").next().unwrap_or(rest)
         };
         let Some(used) = rest.split_once("% used").and_then(|(n, _)| n.trim().parse::<f64>().ok()) else {
             continue;
@@ -1007,13 +1013,43 @@ fn window_pool(
         }
     }
     let Some(tightest) = pools.values().max_by(|a, b| a.used.total_cmp(&b.used)) else {
+        // If a 5H quota window's reset time has already passed (and an active 7D quota exists for this account),
+        // the new 5H window is cleanly at 100% left instead of misleadingly showing "0 tok".
+        let expired_5h = !weekly
+            && readings.iter().any(|r| {
+                r.account == account
+                    && !r.weekly
+                    && r.reset > 0
+                    && r.reset <= now
+                    && pool_filter.is_none_or(|p| r.pool == p)
+            });
+        let active_7d = readings.iter().any(|r| {
+            r.account == account
+                && r.weekly
+                && (r.reset == 0 || r.reset > now)
+                && pool_filter.is_none_or(|p| r.pool == p)
+        });
+        if expired_5h && active_7d {
+            return WindowUsage {
+                is_quota: true,
+                pct_used: Some(0.0),
+                pct_left: Some(100.0),
+                reset_at: 0,
+                stale: false,
+                ..Default::default()
+            };
+        }
         return WindowUsage::default();
     };
     WindowUsage {
         is_quota: true,
         pct_used: Some(tightest.used),
         pct_left: Some((100.0 - tightest.used).clamp(0.0, 100.0)),
-        reset_at: tightest.reset,
+        reset_at: if !weekly && tightest.reset > now + 12 * HOUR {
+            0
+        } else {
+            tightest.reset
+        },
         // Quota only shrinks until it resets, so a critical reading stays true even when old.
         stale: latest > tightest.captured + 300 && tightest.used < critical,
         pools: if pool_filter.is_none() && pools.len() > 1 {
@@ -1210,7 +1246,11 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
                 readings_dirty = true;
                 save_cache(dir, &readings);
             }
-            Err(why) => problems.push(format!("{}: {why}", acc.label)),
+            Err(why) => {
+                let msg = format!("{}: {why}", acc.label);
+                crate::log_diagnostic(&format!("usage check failed: {msg}"));
+                problems.push(msg);
+            }
         }
     }
     if readings_dirty {
