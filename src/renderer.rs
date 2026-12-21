@@ -596,10 +596,15 @@ impl Renderer {
 
         let idle = acc.five_hour.total_tokens <= 0.0 && acc.weekly.total_tokens <= 0.0;
         let note_w = if idle && acc.monthly_tokens > 0.0 { 78.0 } else { 0.0 };
+        let title_w = if acc.split_pools.is_some() {
+            (rect.w * 0.5 - 66.0).max(60.0)
+        } else {
+            rect.w - note_w - 24.0
+        };
         self.draw_text(
             &acc.label,
             &self.fmt_card_title,
-            RectF::new(rect.x + 12.0, rect.y + 3.5, rect.w - note_w - 24.0, 18.0),
+            RectF::new(rect.x + 12.0, rect.y + 3.5, title_w, 18.0),
             theme.text_primary,
         );
         if note_w > 0.0 {
@@ -609,6 +614,75 @@ impl Renderer {
                 RectF::new(rect.right() - note_w - 10.0, rect.y + 5.0, note_w, 15.0),
                 theme.text_muted,
             );
+        }
+
+        if let Some([g5, g7, c5, c7]) = &acc.split_pools {
+            // Single Antigravity card with two side-by-side columns: Gemini | Claude/GPT.
+            let mid_x = rect.x + rect.w * 0.5;
+            self.fill_round(
+                RectF::new(mid_x - 0.5, rect.y + 22.0, 1.0, rect.h - 28.0),
+                0.5,
+                with_alpha(rgb(255, 255, 255), 0.10),
+            );
+            let draw_half = |x0: f32, hw: f32, title: &str, w5: &crate::usage::WindowUsage, w7: &crate::usage::WindowUsage| {
+                self.draw_text(
+                    title,
+                    &self.fmt_pill,
+                    RectF::new(x0 + hw - 58.0, rect.y + 5.5, 58.0, 13.0),
+                    theme.text_muted,
+                );
+                let val_w = 40.0;
+                let bx = x0 + 21.0;
+                let bw = (hw - 21.0 - val_w - 6.0).max(18.0);
+                for (wlbl, wu, y) in [("5H", w5, rect.y + 21.5), ("7D", w7, rect.y + 36.0)] {
+                    self.draw_text(
+                        wlbl,
+                        &self.fmt_pill,
+                        RectF::new(x0, y, 20.0, 15.0),
+                        theme.text_muted,
+                    );
+                    let track = RectF::new(bx, y + 5.5, bw, 5.0);
+                    self.fill_round(track, 2.5, with_alpha(rgb(255, 255, 255), 0.08));
+                    let (txt, fg) = if let (true, Some(left)) = (wu.is_quota, wu.pct_left) {
+                        let used = wu.pct_used.unwrap_or((100.0 - left).clamp(0.0, 100.0));
+                        let kind = if used >= snap.critical_pct {
+                            BarKind::Critical
+                        } else if used >= snap.warning_pct {
+                            BarKind::Warning
+                        } else {
+                            BarKind::Ok
+                        };
+                        let frac = (left / 100.0).clamp(0.0, 1.0) as f32;
+                        if frac > 0.005 {
+                            self.fill_round(
+                                RectF::new(track.x, track.y, (bw * frac).max(5.0), track.h),
+                                2.5,
+                                bar_color(kind),
+                            );
+                        }
+                        let col = match kind {
+                            BarKind::Critical => rgb(252, 165, 165),
+                            BarKind::Warning => rgb(253, 224, 71),
+                            BarKind::Ok => rgb(134, 239, 172),
+                            BarKind::Share => theme.text_secondary,
+                        };
+                        (crate::usage::fmt_pct(left), col)
+                    } else {
+                        ("—".to_string(), theme.text_muted)
+                    };
+                    self.draw_text(
+                        &txt,
+                        &self.fmt_pill,
+                        RectF::new(bx + bw + 5.0, y, val_w, 15.0),
+                        fg,
+                    );
+                }
+            };
+            let pad_x = 12.0;
+            let hw = rect.w * 0.5 - pad_x - 6.0;
+            draw_half(rect.x + pad_x, hw, "Gemini", g5, g7);
+            draw_half(mid_x + 8.0, hw, "Claude/GPT", c5, c7);
+            return;
         }
 
         let value_w = 150.0;

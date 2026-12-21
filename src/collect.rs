@@ -976,7 +976,15 @@ fn window_starts(now: i64, offset: i64) -> [i64; 5] {
     ]
 }
 
-fn window(readings: &[Reading], account: &str, weekly: bool, latest: i64, critical: f64, now: i64) -> WindowUsage {
+fn window_pool(
+    readings: &[Reading],
+    account: &str,
+    weekly: bool,
+    pool_filter: Option<&str>,
+    latest: i64,
+    critical: f64,
+    now: i64,
+) -> WindowUsage {
     let mut pools: BTreeMap<&str, &Reading> = BTreeMap::new();
     let current = readings
         .iter()
@@ -985,6 +993,7 @@ fn window(readings: &[Reading], account: &str, weekly: bool, latest: i64, critic
                 && r.weekly == weekly
                 && (r.reset == 0 || r.reset > now)
                 && !(!r.weekly && r.reset == 0 && r.used == 0.0 && r.pool == "C")
+                && pool_filter.is_none_or(|p| r.pool == p)
         });
     for r in current {
         let worst = pools.entry(r.pool.as_str()).or_insert(r);
@@ -1002,7 +1011,7 @@ fn window(readings: &[Reading], account: &str, weekly: bool, latest: i64, critic
         reset_at: tightest.reset,
         // Quota only shrinks until it resets, so a critical reading stays true even when old.
         stale: latest > tightest.captured + 300 && tightest.used < critical,
-        pools: if pools.len() > 1 {
+        pools: if pool_filter.is_none() && pools.len() > 1 {
             // Gemini first, then Claude and GPT.
             pools.iter().rev().map(|(k, r)| (k.to_string(), 100.0 - r.used)).collect()
         } else {
@@ -1047,8 +1056,23 @@ fn snapshot(cfg: &MonitorConfig, scanned: &[Scanned], readings: &[Reading], note
         ..Default::default()
     };
     for (s, u) in scanned.iter().zip(&used) {
+        let is_ag = s.kind == "antigravity";
+        let split_pools = if is_ag {
+            let g5 = window_pool(readings, &s.label, false, Some("G"), s.tally.latest, cfg.critical_pct, now);
+            let g7 = window_pool(readings, &s.label, true, Some("G"), s.tally.latest, cfg.critical_pct, now);
+            let c5 = window_pool(readings, &s.label, false, Some("C"), s.tally.latest, cfg.critical_pct, now);
+            let c7 = window_pool(readings, &s.label, true, Some("C"), s.tally.latest, cfg.critical_pct, now);
+            if g5.is_quota || g7.is_quota || c5.is_quota || c7.is_quota {
+                Some([g5, g7, c5, c7])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let fill = |i: usize, weekly: bool| {
-            let mut w = window(readings, &s.label, weekly, s.tally.latest, cfg.critical_pct, now);
+            let pf = if is_ag && split_pools.is_some() { Some("G") } else { None };
+            let mut w = window_pool(readings, &s.label, weekly, pf, s.tally.latest, cfg.critical_pct, now);
             w.total_tokens = u[i].0;
             w.active_tokens = u[i].1;
             w.global_share_pct = (totals[i] > 0.0).then(|| (pick(u[i]) / totals[i] * 1000.0).round() / 10.0);
@@ -1062,6 +1086,7 @@ fn snapshot(cfg: &MonitorConfig, scanned: &[Scanned], readings: &[Reading], note
             weekly: fill(3, true),
             daily_tokens: u[2].0,
             monthly_tokens: u[4].0,
+            split_pools,
         };
         let worst = [&account.five_hour, &account.weekly]
             .iter()

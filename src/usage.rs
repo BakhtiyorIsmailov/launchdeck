@@ -27,6 +27,8 @@ pub struct AccountUsage {
     pub weekly: WindowUsage,
     pub daily_tokens: f64,
     pub monthly_tokens: f64,
+    /// Present for Antigravity cards: `[gemini_5h, gemini_7d, claude_5h, claude_7d]` rendered side-by-side inside one block.
+    pub split_pools: Option<[WindowUsage; 4]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,6 +122,11 @@ impl WindowUsage {
 impl AccountUsage {
     /// Returns `(gemini_min_left, claude_min_left)` across 5H and 7D when an account has both pools.
     pub fn pool_split(&self) -> Option<(f64, f64)> {
+        if let Some([g5, g7, c5, c7]) = &self.split_pools {
+            let g = [g5, g7].iter().filter(|w| w.is_quota).filter_map(|w| w.pct_left).reduce(f64::min)?;
+            let c = [c5, c7].iter().filter(|w| w.is_quota).filter_map(|w| w.pct_left).reduce(f64::min)?;
+            return Some((g, c));
+        }
         let mut g_min: Option<f64> = None;
         let mut c_min: Option<f64> = None;
         for w in [&self.five_hour, &self.weekly] {
@@ -142,10 +149,10 @@ impl AccountUsage {
 
         if let Some((g_left, c_left)) = self.pool_split() {
             let g_used = (100.0 - g_left).clamp(0.0, 100.0);
-            let c_used = (100.0 - c_left).clamp(0.0, 100.0);
+            // Main indicator follows Gemini's own limit only (Claude/GPT does not change its color).
             let kind = if g_used >= critical_pct {
                 BarKind::Critical
-            } else if g_used >= warning_pct || c_used >= critical_pct {
+            } else if g_used >= warning_pct {
                 BarKind::Warning
             } else {
                 BarKind::Ok
@@ -381,10 +388,10 @@ pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String,
             let g_clamped = g_left.clamp(0.0, 100.0);
             let c_clamped = c_left.clamp(0.0, 100.0);
             let g_used = 100.0 - g_clamped;
-            let c_used = 100.0 - c_clamped;
+            // Main Island LED & bar follow Gemini's own limit only.
             let kind = if g_used >= snap.critical_pct {
                 BarKind::Critical
-            } else if g_used >= snap.warning_pct || c_used >= snap.critical_pct {
+            } else if g_used >= snap.warning_pct {
                 BarKind::Warning
             } else {
                 BarKind::Ok
