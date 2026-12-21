@@ -58,7 +58,12 @@ Output: `target\release\launchdeck.exe`. Pass `--hidden` on startup to launch si
 ## Privacy & Security
 - **Zero telemetry, zero analytics, zero network calls** from LaunchDeck itself.
 - **Never reads credentials, cookies, or Windows Credential Manager entries.**
-- **Unsigned binary notice**: Release binaries are built publicly via [GitHub Actions](.github/workflows/release.yml) with `SHA256SUMS.txt`. Because the executable is not code-signed, Windows SmartScreen or Smart App Control may warn on first run — you can verify the SHA-256 hash or build from source in one command.
+- **Unsigned binary notice**: Release binaries are built publicly via [GitHub Actions](.github/workflows/release.yml) with `SHA256SUMS.txt`. Because the executable is not code-signed yet, Windows SmartScreen or Smart App Control may warn on first run — you can verify the SHA-256 hash or build from source in one command.
+
+## Code Signing Policy
+- **Free code signing** is planned / provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application pending).
+- **Roles**: Committer, reviewer, and approver — `@BakhtiyorIsmailov` (solo maintainer). All signed binaries will be built strictly from tagged commits on `main` via public GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+- **Privacy**: This project does not transmit any user data to external servers.
 
 ## License
 [MIT](LICENSE) © 2026 Bakhtiyor Ismailov
