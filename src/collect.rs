@@ -505,9 +505,22 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
             .env("SSH_CONNECTION", "1");
     }
     let (out, err) = run_capture(cmd, Duration::from_secs(45))?;
-    let parsed = parse_json(out.trim())
+    // `conhost.exe --headless` prepends/appends VT escape sequences around stdout; extract `{...}`.
+    let clean_json = out
+        .find('{')
+        .zip(out.rfind('}'))
+        .filter(|(a, b)| b > a)
+        .map(|(a, b)| &out[a..=b]);
+    let parsed = clean_json
+        .and_then(parse_json)
         .filter(|j| groups_of(j).is_some())
-        .or_else(|| out.lines().rev().find_map(|l| parse_json(l.trim()).filter(|j| groups_of(j).is_some())));
+        .or_else(|| parse_json(out.trim()).filter(|j| groups_of(j).is_some()))
+        .or_else(|| {
+            out.lines().rev().find_map(|l| {
+                let s = l.find('{').zip(l.rfind('}')).filter(|(a, b)| b > a).map(|(a, b)| &l[a..=b])?;
+                parse_json(s).filter(|j| groups_of(j).is_some())
+            })
+        });
     let Some(root) = parsed else {
         let all = format!("{out} {err}");
         let low = all.to_ascii_lowercase();
