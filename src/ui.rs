@@ -1,0 +1,717 @@
+use crate::catalog::scan_all_apps;
+use crate::config::{item_exists, Config, EdgePosition, ItemConfig, ItemKind};
+use crate::usage::{fleet_banner_text, UsageSnapshot};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub const HEADER_H: f32 = 62.0;
+pub const FOOTER_H: f32 = 44.0;
+pub const SIDEBAR_W: f32 = 176.0;
+pub const CONTENT_PAD_X: f32 = 18.0;
+pub const CONTENT_PAD_TOP: f32 = 14.0;
+pub const CARD_H: f32 = 58.0;
+pub const CARD_GAP: f32 = 10.0;
+pub const SECTION_H: f32 = 28.0;
+pub const NAV_ITEM_H: f32 = 38.0;
+pub const NAV_GAP: f32 = 4.0;
+pub const NAV_TOP: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VirtualPage {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub icon: String,
+    pub accent: String,
+    pub items: Vec<ItemConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderButton {
+    Config,
+    Reload,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FooterButton {
+    #[default]
+    Files,
+    Terminal,
+    Settings,
+    Lock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitTarget {
+    None,
+    Nav(usize),
+    Card(usize),
+    UsageCard(usize),
+    HeaderBtn(HeaderButton),
+    FooterBtn(FooterButton),
+    SearchBox,
+    ClearSearch,
+}
+
+#[derive(Clone, Debug)]
+pub struct SectionLayout {
+    pub title: String,
+    pub y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CardLayout {
+    pub item_idx: usize,
+    pub rect: RectF,
+}
+
+#[derive(Clone, Debug)]
+pub struct NavLayout {
+    pub page_idx: usize,
+    pub rect: RectF,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PanelLayout {
+    pub width: f32,
+    pub height: f32,
+    pub search_rect: RectF,
+    pub clear_search_rect: Option<RectF>,
+    pub config_btn: RectF,
+    pub reload_btn: RectF,
+    pub close_btn: RectF,
+    pub content_rect: RectF,
+    pub nav_items: Vec<NavLayout>,
+    pub page_banner: Option<(String, RectF)>,
+    pub usage_fleet_strip: Option<RectF>,
+    pub usage_cards: Vec<(usize, RectF)>,
+    pub sections: Vec<SectionLayout>,
+    pub cards: Vec<CardLayout>,
+    pub footer_btns: [(FooterButton, RectF); 4],
+    pub total_content_h: f32,
+    pub max_scroll: f32,
+}
+
+pub struct AppState {
+    pub config_path: PathBuf,
+    pub config: Config,
+    pub status_error: Option<String>,
+    pub active_hotkey_label: String,
+    pub usage: Option<UsageSnapshot>,
+    pub usage_loading: bool,
+    pub all_apps: Vec<ItemConfig>,
+    pub pages: Vec<VirtualPage>,
+    pub active_page: usize,
+    pub search_query: String,
+    pub displayed_items: Vec<ItemConfig>,
+    pub displayed_missing: Vec<bool>,
+    pub scroll_y: f32,
+    pub hover: HitTarget,
+    pub selected_card: Option<usize>,
+    pub pressed: HitTarget,
+    pub layout: PanelLayout,
+    pub panel_visible: bool,
+    pub last_panel_hide: Option<Instant>,
+    pub menu_open: bool,
+    pub edge_hovered: bool,
+    pub edge_dragging: bool,
+    pub edge_drag_moved: bool,
+    pub edge_drag_start_y: i32,
+    pub edge_drag_orig_ratio: f32,
+    pub dpi_scale: f32,
+    pub edge_dpi_scale: f32,
+    pub autostart_enabled: bool,
+}
+
+impl AppState {
+    pub fn new(config_path: PathBuf, config: Config, status_error: Option<String>) -> Self {
+        let all_apps = if config.general.scan_start_menu {
+            scan_all_apps()
+        } else {
+            Vec::new()
+        };
+        let mut s = Self {
+            config_path,
+            config,
+            status_error,
+            active_hotkey_label: String::new(),
+            usage: None,
+            usage_loading: false,
+            all_apps,
+            pages: Vec::new(),
+            active_page: 1, // Land on Tools by default when configured!
+            search_query: String::new(),
+            displayed_items: Vec::new(),
+            displayed_missing: Vec::new(),
+            scroll_y: 0.0,
+            hover: HitTarget::None,
+            selected_card: None,
+            pressed: HitTarget::None,
+            layout: PanelLayout::default(),
+            panel_visible: false,
+            last_panel_hide: None,
+            menu_open: false,
+            edge_hovered: false,
+            edge_dragging: false,
+            edge_drag_moved: false,
+            edge_drag_start_y: 0,
+            edge_drag_orig_ratio: 0.45,
+            dpi_scale: 1.0,
+            edge_dpi_scale: 1.0,
+            autostart_enabled: false,
+        };
+        s.rebuild_pages();
+        if s.active_page >= s.pages.len() {
+            s.active_page = 0;
+        }
+        s.rebuild_displayed();
+        s
+    }
+
+    pub fn reload_from(&mut self, cfg: Config, err: Option<String>, rescan: bool) {
+        let prev_id = self.pages.get(self.active_page).map(|p| p.id.clone());
+        self.config = cfg;
+        self.status_error = err;
+        if rescan {
+            self.all_apps = if self.config.general.scan_start_menu {
+                scan_all_apps()
+            } else {
+                Vec::new()
+            };
+        }
+        self.rebuild_pages();
+        if let Some(id) = prev_id {
+            if let Some(idx) = self.pages.iter().position(|p| p.id == id) {
+                self.active_page = idx;
+            } else {
+                self.active_page = 0;
+            }
+        } else {
+            self.active_page = 0;
+        }
+        self.scroll_y = 0.0;
+        self.hover = HitTarget::None;
+        self.pressed = HitTarget::None;
+        self.rebuild_displayed();
+    }
+
+    pub fn rebuild_pages(&mut self) {
+        let mut pages = Vec::new();
+        let mut pinned_items = Vec::new();
+        for p in &self.config.pages {
+            for item in &p.items {
+                if item.pinned {
+                    if !self.config.general.hide_missing || item_exists(item) {
+                        pinned_items.push(item.clone());
+                    }
+                }
+            }
+        }
+
+        pages.push(VirtualPage {
+            id: "__pinned__".to_string(),
+            title: "Pinned".to_string(),
+            subtitle: "Quick-access favorites · Right-click any tile to pin or unpin".to_string(),
+            icon: "star".to_string(),
+            accent: "#F59E0B".to_string(),
+            items: pinned_items,
+        });
+
+        for p in &self.config.pages {
+            let items: Vec<ItemConfig> = p
+                .items
+                .iter()
+                .filter(|it| !self.config.general.hide_missing || item_exists(it))
+                .cloned()
+                .collect();
+            // Nothing from this page is installed here.
+            if items.is_empty() && !p.items.is_empty() && self.config.general.hide_missing {
+                continue;
+            }
+            pages.push(VirtualPage {
+                id: p.id.clone(),
+                title: p.title.clone(),
+                subtitle: p.subtitle.clone(),
+                icon: p.icon.clone(),
+                accent: p.accent.clone(),
+                items,
+            });
+        }
+
+        if self.config.general.scan_start_menu && self.config.general.show_all_apps_page {
+            pages.push(VirtualPage {
+                id: "__all__".to_string(),
+                title: "All Apps".to_string(),
+                subtitle: "Auto-indexed Start Menu shortcuts".to_string(),
+                icon: "grid".to_string(),
+                accent: "#94A3B8".to_string(),
+                items: self.all_apps.clone(),
+            });
+        }
+
+        self.pages = pages;
+    }
+
+    pub fn rebuild_displayed(&mut self) {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+
+        if q.is_empty() {
+            if let Some(page) = self.pages.get(self.active_page) {
+                items = page.items.clone();
+            }
+        } else {
+            let mut seen = HashSet::new();
+            let mut prefix_matches = Vec::new();
+            let mut sub_matches = Vec::new();
+
+            let mut consider = |it: &ItemConfig| {
+                let key = format!(
+                    "{}|{}",
+                    it.name.to_ascii_lowercase(),
+                    it.target.to_ascii_lowercase()
+                );
+                if !seen.insert(key) {
+                    return;
+                }
+                let name_l = it.name.to_ascii_lowercase();
+                let sub_l = it.subtitle.to_ascii_lowercase();
+                let sec_l = it.section.to_ascii_lowercase();
+                let tgt_l = it.target.to_ascii_lowercase();
+                if name_l.starts_with(&q) {
+                    prefix_matches.push(it.clone());
+                } else if name_l.contains(&q)
+                    || sub_l.contains(&q)
+                    || sec_l.contains(&q)
+                    || tgt_l.contains(&q)
+                {
+                    sub_matches.push(it.clone());
+                }
+            };
+
+            for p in &self.config.pages {
+                for it in &p.items {
+                    if !self.config.general.hide_missing || item_exists(it) {
+                        consider(it);
+                    }
+                }
+            }
+            for it in &self.all_apps {
+                consider(it);
+            }
+            prefix_matches.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            sub_matches.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            items.extend(prefix_matches);
+            items.extend(sub_matches);
+        }
+
+        let missing: Vec<bool> = items
+            .iter()
+            .map(|it| {
+                if it.kind == ItemKind::App || it.kind == ItemKind::Cli {
+                    !item_exists(it)
+                } else {
+                    false
+                }
+            })
+            .collect();
+
+        self.displayed_items = items;
+        self.displayed_missing = missing;
+        self.selected_card = if !q.is_empty() && !self.displayed_items.is_empty() {
+            Some(0)
+        } else {
+            None
+        };
+        self.scroll_y = 0.0;
+        self.recompute_layout();
+    }
+
+    pub fn recompute_layout(&mut self) {
+        let w = self.config.general.panel_width;
+        let h = self.config.general.panel_height;
+        let cols = self.config.general.columns.clamp(2, 5);
+
+        let close_btn = RectF::new(w - 42.0, 15.0, 30.0, 30.0);
+        let reload_btn = RectF::new(close_btn.x - 36.0, 15.0, 30.0, 30.0);
+        let config_btn = RectF::new(reload_btn.x - 36.0, 15.0, 30.0, 30.0);
+
+        let search_x = SIDEBAR_W + 18.0;
+        let search_w = (config_btn.x - 14.0 - search_x).max(200.0);
+        let search_rect = RectF::new(search_x, 14.0, search_w, 34.0);
+        let clear_search_rect = if !self.search_query.is_empty() {
+            Some(RectF::new(search_rect.right() - 28.0, search_rect.y + 5.0, 24.0, 24.0))
+        } else {
+            None
+        };
+
+        let mut nav_items = Vec::with_capacity(self.pages.len());
+        let mut ny = HEADER_H + NAV_TOP;
+        for i in 0..self.pages.len() {
+            nav_items.push(NavLayout {
+                page_idx: i,
+                rect: RectF::new(10.0, ny, SIDEBAR_W - 20.0, NAV_ITEM_H),
+            });
+            ny += NAV_ITEM_H + NAV_GAP;
+        }
+
+        let content_rect = RectF::new(
+            SIDEBAR_W,
+            HEADER_H,
+            w - SIDEBAR_W,
+            h - HEADER_H - FOOTER_H,
+        );
+
+        let avail_w = content_rect.w - CONTENT_PAD_X * 2.0 - 8.0; // leave room for scrollbar
+        let card_w = ((avail_w - CARD_GAP * (cols.saturating_sub(1) as f32)) / cols as f32).max(120.0);
+
+        let mut sections = Vec::new();
+        let mut cards = Vec::new();
+        let mut usage_cards = Vec::new();
+        let mut usage_fleet_strip: Option<RectF> = None;
+        let mut cur_y = CONTENT_PAD_TOP;
+        let searching = !self.search_query.trim().is_empty();
+        let mut page_banner: Option<(String, RectF)> = None;
+
+        if !searching {
+            let active_id = self
+                .pages
+                .get(self.active_page)
+                .map(|p| p.id.as_str())
+                .unwrap_or("");
+            let banner_override = if active_id == "tools" {
+                self.usage.as_ref().map(fleet_banner_text)
+            } else {
+                None
+            };
+            let banner_text = banner_override.or_else(|| {
+                self.pages
+                    .get(self.active_page)
+                    .map(|p| p.subtitle.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(sub) = banner_text {
+                let br = RectF::new(
+                    content_rect.x + CONTENT_PAD_X,
+                    cur_y,
+                    avail_w,
+                    28.0,
+                );
+                page_banner = Some((sub, br));
+                cur_y += 38.0;
+            }
+
+            if active_id == "tokengauge" {
+                if let Some(snap) = &self.usage {
+                    if snap.online && !snap.accounts.is_empty() {
+                        sections.push(SectionLayout {
+                            title: "Live limits and usage (5-hour and weekly)".to_string(),
+                            y: cur_y,
+                        });
+                        cur_y += SECTION_H;
+                        let sr = RectF::new(
+                            content_rect.x + CONTENT_PAD_X,
+                            cur_y,
+                            avail_w,
+                            30.0,
+                        );
+                        usage_fleet_strip = Some(sr);
+                        cur_y += 38.0;
+
+                        let ucols = 2usize;
+                        let ugap = 10.0;
+                        let ucard_h = 54.0;
+                        let ucard_w = ((avail_w - ugap) / ucols as f32).max(160.0);
+                        for idx in 0..snap.accounts.len() {
+                            let col = idx % ucols;
+                            let row = idx / ucols;
+                            let x = content_rect.x + CONTENT_PAD_X + (col as f32) * (ucard_w + ugap);
+                            let y = cur_y + (row as f32) * (ucard_h + 6.0);
+                            usage_cards.push((idx, RectF::new(x, y, ucard_w, ucard_h)));
+                        }
+                        let urows = (snap.accounts.len() + ucols - 1) / ucols;
+                        cur_y += (urows as f32) * (ucard_h + 6.0) + 8.0;
+                    }
+                }
+            }
+        }
+
+        if searching {
+            sections.push(SectionLayout {
+                title: format!(
+                    "Search results ({})",
+                    self.displayed_items.len()
+                ),
+                y: cur_y,
+            });
+            cur_y += SECTION_H;
+            for (idx, _) in self.displayed_items.iter().enumerate() {
+                let col = idx % cols;
+                let row = idx / cols;
+                let x = content_rect.x + CONTENT_PAD_X + (col as f32) * (card_w + CARD_GAP);
+                let y = cur_y + (row as f32) * (CARD_H + CARD_GAP);
+                cards.push(CardLayout {
+                    item_idx: idx,
+                    rect: RectF::new(x, y, card_w, CARD_H),
+                });
+            }
+            let rows = (self.displayed_items.len() + cols - 1) / cols;
+            if rows > 0 {
+                cur_y += (rows as f32) * (CARD_H + CARD_GAP);
+            }
+        } else {
+            // Group contiguous items sharing the same `section` (or render ungrouped first).
+            let mut i = 0;
+            let mut last_section: Option<String> = None;
+            while i < self.displayed_items.len() {
+                let sec_name = self.displayed_items[i].section.trim().to_string();
+                let show_sec = if !sec_name.is_empty() {
+                    sec_name
+                } else {
+                    String::new()
+                };
+                if last_section.as_deref() != Some(show_sec.as_str()) {
+                    if !show_sec.is_empty() {
+                        if last_section.is_some() {
+                            cur_y += 10.0;
+                        }
+                        sections.push(SectionLayout {
+                            title: show_sec.clone(),
+                            y: cur_y,
+                        });
+                        cur_y += SECTION_H;
+                    }
+                    last_section = Some(show_sec.clone());
+                }
+
+                // Gather run of items belonging to this section.
+                let start = i;
+                while i < self.displayed_items.len()
+                    && self.displayed_items[i].section.trim() == show_sec
+                {
+                    i += 1;
+                }
+                let count = i - start;
+                for local_idx in 0..count {
+                    let col = local_idx % cols;
+                    let row = local_idx / cols;
+                    let x = content_rect.x + CONTENT_PAD_X + (col as f32) * (card_w + CARD_GAP);
+                    let y = cur_y + (row as f32) * (CARD_H + CARD_GAP);
+                    cards.push(CardLayout {
+                        item_idx: start + local_idx,
+                        rect: RectF::new(x, y, card_w, CARD_H),
+                    });
+                }
+                let rows = (count + cols - 1) / cols;
+                cur_y += (rows as f32) * (CARD_H + CARD_GAP);
+            }
+        }
+
+        let total_content_h = cur_y + 12.0;
+        let max_scroll = (total_content_h - content_rect.h).max(0.0);
+        if self.scroll_y > max_scroll {
+            self.scroll_y = max_scroll;
+        }
+        if self.scroll_y < 0.0 {
+            self.scroll_y = 0.0;
+        }
+
+        let fy = h - FOOTER_H + 8.0;
+        let fh = FOOTER_H - 16.0;
+        let mut bx = w - 16.0;
+        let defs = [
+            (FooterButton::Lock, 62.0),
+            (FooterButton::Settings, 76.0),
+            (FooterButton::Terminal, 76.0),
+            (FooterButton::Files, 62.0),
+        ];
+        let mut footer_arr = [(FooterButton::Files, RectF::default()); 4];
+        for (i, (btn, bw)) in defs.iter().enumerate() {
+            bx -= bw;
+            footer_arr[3 - i] = (*btn, RectF::new(bx, fy, *bw, fh));
+            bx -= 6.0;
+        }
+
+        self.layout = PanelLayout {
+            width: w,
+            height: h,
+            search_rect,
+            clear_search_rect,
+            config_btn,
+            reload_btn,
+            close_btn,
+            content_rect,
+            nav_items,
+            page_banner,
+            usage_fleet_strip,
+            usage_cards,
+            sections,
+            cards,
+            footer_btns: footer_arr,
+            total_content_h,
+            max_scroll,
+        };
+    }
+
+    pub fn hit_test(&self, lx: f32, ly: f32) -> HitTarget {
+        if let Some(clr) = self.layout.clear_search_rect {
+            if clr.contains(lx, ly) {
+                return HitTarget::ClearSearch;
+            }
+        }
+        if self.layout.close_btn.contains(lx, ly) {
+            return HitTarget::HeaderBtn(HeaderButton::Close);
+        }
+        if self.layout.reload_btn.contains(lx, ly) {
+            return HitTarget::HeaderBtn(HeaderButton::Reload);
+        }
+        if self.layout.config_btn.contains(lx, ly) {
+            return HitTarget::HeaderBtn(HeaderButton::Config);
+        }
+        if self.layout.search_rect.contains(lx, ly) {
+            return HitTarget::SearchBox;
+        }
+        for nav in &self.layout.nav_items {
+            if nav.rect.contains(lx, ly) {
+                return HitTarget::Nav(nav.page_idx);
+            }
+        }
+        for (btn, r) in &self.layout.footer_btns {
+            if r.contains(lx, ly) {
+                return HitTarget::FooterBtn(*btn);
+            }
+        }
+        if self.layout.content_rect.contains(lx, ly) {
+            let cy = ly - self.layout.content_rect.y + self.scroll_y;
+            for (uidx, urect) in &self.layout.usage_cards {
+                if lx >= urect.x && lx <= urect.right() && cy >= urect.y && cy <= urect.bottom() {
+                    return HitTarget::UsageCard(*uidx);
+                }
+            }
+            for card in &self.layout.cards {
+                let card_y_rel = card.rect.y;
+                if lx >= card.rect.x
+                    && lx <= card.rect.right()
+                    && cy >= card_y_rel
+                    && cy <= card_y_rel + card.rect.h
+                {
+                    return HitTarget::Card(card.item_idx);
+                }
+            }
+        }
+        HitTarget::None
+    }
+
+    pub fn set_page(&mut self, idx: usize) {
+        if idx < self.pages.len() {
+            self.active_page = idx;
+            self.search_query.clear();
+            self.hover = HitTarget::None;
+            self.rebuild_displayed();
+        }
+    }
+
+    pub fn toggle_pin(&mut self, item: &ItemConfig) -> bool {
+        let mut found = false;
+        let mut now_pinned = false;
+        for page in &mut self.config.pages {
+            for it in &mut page.items {
+                if it.name.eq_ignore_ascii_case(&item.name)
+                    && it.target.eq_ignore_ascii_case(&item.target)
+                {
+                    it.pinned = !it.pinned;
+                    now_pinned = it.pinned;
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            // Pinning an item from auto-scanned All Apps: add it to first page (or create "Custom").
+            let mut copy = item.clone();
+            copy.pinned = true;
+            copy.section = "Pinned Extras".to_string();
+            now_pinned = true;
+            if let Some(last) = self.config.pages.last_mut() {
+                last.items.push(copy);
+            }
+        }
+        self.rebuild_pages();
+        self.rebuild_displayed();
+        now_pinned
+    }
+
+    pub fn total_apps_count(&self) -> usize {
+        let mut seen = HashSet::new();
+        for p in &self.config.pages {
+            for it in &p.items {
+                seen.insert(format!("{}|{}", it.name.to_ascii_lowercase(), it.target.to_ascii_lowercase()));
+            }
+        }
+        for it in &self.all_apps {
+            seen.insert(format!("{}|{}", it.name.to_ascii_lowercase(), it.target.to_ascii_lowercase()));
+        }
+        seen.len()
+    }
+
+    pub fn move_selection(&mut self, dx: isize, dy: isize) {
+        let len = self.displayed_items.len();
+        if len == 0 {
+            self.selected_card = None;
+            return;
+        }
+        let cols = self.config.general.columns.clamp(2, 5) as isize;
+        let cur = self.selected_card.unwrap_or(0) as isize;
+        let next = (cur + dx + dy * cols).clamp(0, (len - 1) as isize) as usize;
+        self.selected_card = Some(next);
+        self.ensure_card_visible(next);
+    }
+
+    pub fn ensure_card_visible(&mut self, item_idx: usize) {
+        if let Some(card) = self.layout.cards.iter().find(|c| c.item_idx == item_idx) {
+            let top = card.rect.y - 8.0;
+            let bot = card.rect.y + card.rect.h + 8.0;
+            if top < self.scroll_y {
+                self.scroll_y = top.max(0.0);
+            } else if bot > self.scroll_y + self.layout.content_rect.h {
+                self.scroll_y = (bot - self.layout.content_rect.h).min(self.layout.max_scroll);
+            }
+        }
+    }
+
+    pub fn edge_label(&self) -> &'static str {
+        match self.config.general.edge_button {
+            EdgePosition::Left => "Left",
+            EdgePosition::Right => "Right",
+            EdgePosition::Island => "Island",
+            EdgePosition::Hidden => "Hidden",
+        }
+    }
+}

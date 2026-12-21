@@ -1,0 +1,385 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, Default)]
+pub struct WindowUsage {
+    pub is_quota: bool,
+    pub pct_used: Option<f64>,
+    pub pct_left: Option<f64>,
+    pub global_share_pct: Option<f64>,
+    pub total_tokens: f64,
+    pub active_tokens: f64,
+    /// Epoch seconds, 0 when unknown.
+    pub reset_at: i64,
+    /// The account was used after this reading was taken.
+    pub stale: bool,
+    /// Percent left per model pool (`G` Gemini, `C` Claude and GPT), only when there are two.
+    pub pools: Vec<(String, f64)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AccountUsage {
+    pub label: String,
+    #[allow(dead_code)]
+    pub provider: String,
+    #[allow(dead_code)]
+    pub mode: String,
+    pub five_hour: WindowUsage,
+    pub weekly: WindowUsage,
+    pub daily_tokens: f64,
+    pub monthly_tokens: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UsageSnapshot {
+    pub online: bool,
+    pub warning_pct: f64,
+    pub critical_pct: f64,
+    pub token_basis: String,
+    pub warning_count: u64,
+    pub critical_count: u64,
+    pub total_1h: f64,
+    pub total_5h: f64,
+    pub total_1d: f64,
+    pub total_7d: f64,
+    pub total_30d: f64,
+    pub accounts: Vec<AccountUsage>,
+    pub note: String,
+    /// Epoch seconds when the newest limit reading or snapshot was captured (0 if unknown).
+    pub captured_at: i64,
+    /// True when showing cached readings before the initial log scan finishes.
+    pub from_cache_only: bool,
+}
+
+/// Ordered by severity so the worst of several windows can be picked with `max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BarKind {
+    Share,
+    Ok,
+    Warning,
+    Critical,
+}
+
+#[derive(Clone, Debug)]
+pub struct UsageDisplay {
+    pub text: String,
+    pub bar_frac: f32,
+    pub bar_kind: BarKind,
+}
+
+impl WindowUsage {
+    fn quota_text(&self, left: f64) -> String {
+        let wait = time_until(self.reset_at);
+        let mark = if self.stale { "~" } else { "" };
+        if !self.pools.is_empty() {
+            let pools: Vec<String> = self.pools.iter().map(|(p, l)| format!("{p} {mark}{}", fmt_pct(*l))).collect();
+            // Only the largest unit fits beside two pools.
+            let short = wait.as_deref().and_then(|w| w.split(' ').next()).map(|w| format!(" · {w}"));
+            return format!("{}{}", pools.join(" · "), short.unwrap_or_default());
+        }
+        match wait {
+            _ if self.stale => format!("~{} left · old", fmt_pct(left)),
+            Some(wait) => format!("{} left · {wait}", fmt_pct(left)),
+            None => format!("{} left", fmt_pct(left)),
+        }
+    }
+
+    /// One gauge bar: `% left` for real quotas, otherwise tokens and fleet share.
+    pub fn to_bar(&self, warning_pct: f64, critical_pct: f64, token_basis: &str) -> UsageDisplay {
+        if let (true, Some(left)) = (self.is_quota, self.pct_left) {
+            let used = self.pct_used.unwrap_or(100.0 - left);
+            return UsageDisplay {
+                text: self.quota_text(left),
+                bar_frac: (left / 100.0).clamp(0.0, 1.0) as f32,
+                bar_kind: if used >= critical_pct {
+                    BarKind::Critical
+                } else if used >= warning_pct {
+                    BarKind::Warning
+                } else {
+                    BarKind::Ok
+                },
+            };
+        }
+        let tokens = if token_basis.eq_ignore_ascii_case("active") {
+            self.active_tokens
+        } else {
+            self.total_tokens
+        };
+        let share = self.global_share_pct.unwrap_or(0.0).clamp(0.0, 100.0);
+        UsageDisplay {
+            text: if tokens > 0.0 {
+                format!("{} · {} shr", fmt_tokens(tokens), fmt_pct(share))
+            } else {
+                "0 tok".to_string()
+            },
+            bar_frac: (share / 100.0) as f32,
+            bar_kind: BarKind::Share,
+        }
+    }
+}
+
+impl AccountUsage {
+    pub fn to_display(&self, warning_pct: f64, critical_pct: f64, token_basis: &str) -> UsageDisplay {
+        let use_active = token_basis.eq_ignore_ascii_case("active");
+        let w5 = &self.five_hour;
+        let ww = &self.weekly;
+        let tok5 = if use_active { w5.active_tokens } else { w5.total_tokens };
+
+        if w5.is_quota {
+            if let Some(left) = w5.pct_left {
+                let used = w5.pct_used.unwrap_or((100.0 - left).clamp(0.0, 100.0));
+                let kind = if used >= critical_pct {
+                    BarKind::Critical
+                } else if used >= warning_pct {
+                    BarKind::Warning
+                } else {
+                    BarKind::Ok
+                };
+                let mut text = format!("5H {} left", fmt_pct(left));
+                if ww.is_quota {
+                    if let Some(wleft) = ww.pct_left {
+                        text.push_str(&format!(" · 7D {}", fmt_pct(wleft)));
+                    }
+                } else if tok5 > 0.0 {
+                    text.push_str(&format!(" · {}", fmt_tokens(tok5)));
+                }
+                return UsageDisplay {
+                    text,
+                    bar_frac: (left / 100.0).clamp(0.0, 1.0) as f32,
+                    bar_kind: kind,
+                };
+            }
+        }
+
+        // Uncapped local account: show honest token usage & fleet share % (never invent a quota limit).
+        let share = w5.global_share_pct.unwrap_or(0.0).clamp(0.0, 100.0);
+        let text = if tok5 > 0.0 {
+            format!("5H {} · {} shr", fmt_tokens(tok5), fmt_pct(share))
+        } else if self.daily_tokens > 0.0 {
+            format!("5H 0 · 1D {}", fmt_tokens(self.daily_tokens))
+        } else if self.monthly_tokens > 0.0 {
+            format!("5H 0 · 30D {}", fmt_tokens(self.monthly_tokens))
+        } else {
+            "5H 0 tok (idle)".to_string()
+        };
+        UsageDisplay {
+            text,
+            bar_frac: (share / 100.0).clamp(0.0, 1.0) as f32,
+            bar_kind: BarKind::Share,
+        }
+    }
+}
+
+/// Days from 1970-01-01 to a calendar date (proleptic Gregorian, years after 0).
+pub const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+// Checked at compile time, because Smart App Control blocks test executables here.
+const _: () = assert!(days_from_civil(1970, 1, 1) == 0);
+const _: () = assert!(days_from_civil(2026, 12, 20) == 20807);
+const _: () = assert!(days_from_civil(2028, 3, 1) == 21244);
+
+/// Calendar date for a day number counted from 1970-01-01.
+pub const fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+const _: () = assert!(matches!(civil_from_days(20807), (2026, 12, 20)));
+
+/// Time left until an epoch-second timestamp; `None` if past or unknown.
+fn time_until(at: i64) -> Option<String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let mins = (at - now) / 60;
+    if at <= now {
+        None
+    } else if mins >= 1_440 {
+        Some(format!("{}d {}h", mins / 1_440, mins % 1_440 / 60))
+    } else if mins >= 60 {
+        Some(format!("{}h {}m", mins / 60, mins % 60))
+    } else {
+        Some(format!("{}m", mins.max(1)))
+    }
+}
+
+pub fn fmt_pct(v: f64) -> String {
+    let clamped = v.clamp(0.0, 100.0);
+    if (clamped - clamped.round()).abs() < 0.05 {
+        format!("{}%", clamped.round() as i64)
+    } else {
+        format!("{clamped:.1}%")
+    }
+}
+
+pub fn fmt_tokens(n: f64) -> String {
+    if n >= 1_000_000_000.0 {
+        format!("{:.2}B", n / 1_000_000_000.0)
+    } else if n >= 1_000_000.0 {
+        let m = n / 1_000_000.0;
+        if m >= 100.0 {
+            format!("{m:.0}M")
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if n >= 1_000.0 {
+        let k = n / 1_000.0;
+        if k >= 100.0 {
+            format!("{k:.0}K")
+        } else {
+            format!("{k:.1}K")
+        }
+    } else {
+        format!("{}", n.round() as i64)
+    }
+}
+
+/// Matches a LaunchDeck card name on the Tools page to a monitored account label.
+pub fn match_account_for_item<'a>(
+    snap: &'a UsageSnapshot,
+    item_name: &str,
+) -> Option<&'a AccountUsage> {
+    if !snap.online {
+        return None;
+    }
+    let name = item_name.trim().to_ascii_lowercase();
+    let target_labels: &[&str] = match name.as_str() {
+        "claude code" | "claude" => &["claude code"],
+        "codex cli" | "chatgpt" | "chatgpt codex" => &["chatgpt codex"],
+        "antigravity" | "antigravity cli" | "antigravity ide" => &["antigravity"],
+        "opencode" | "opencode desktop" => &["opencode"],
+        "deepai code" => &["deepai code"],
+        "lm studio" | "lm studio cli" => &["lm studio"],
+        "gemini" | "gemini cli" => &["gemini cli"],
+        _ => return None,
+    };
+    snap.accounts
+        .iter()
+        .find(|a| target_labels.contains(&a.label.trim().to_ascii_lowercase().as_str()))
+}
+
+/// Ordered LaunchDeck tile names (Desktop app first, CLI second) for a monitored account label.
+pub fn preferred_item_names(account_label: &str) -> &'static [&'static str] {
+    match account_label.trim().to_ascii_lowercase().as_str() {
+        "claude code" => &["Claude", "Claude Code"],
+        "chatgpt codex" => &["ChatGPT", "Codex CLI"],
+        "antigravity" => &["Antigravity", "Antigravity CLI"],
+        "opencode" => &["OpenCode Desktop", "OpenCode"],
+        "deepai code" => &["DeepAI Code"],
+        "lm studio" => &["LM Studio", "LM Studio CLI"],
+        "gemini cli" => &["Gemini CLI"],
+        _ => &[],
+    }
+}
+
+pub fn fleet_banner_text(snap: &UsageSnapshot) -> String {
+    // A check in progress, or why one failed, takes the whole line.
+    if !snap.note.is_empty() {
+        return snap.note.clone();
+    }
+    let mut parts = vec![
+        format!("5H: {} tok", fmt_tokens(snap.total_5h)),
+        format!("7D: {}", fmt_tokens(snap.total_7d)),
+    ];
+    if snap.critical_count > 0 {
+        parts.push(format!("{} critical", snap.critical_count));
+    } else if snap.warning_count > 0 {
+        parts.push(format!("{} warning", snap.warning_count));
+    }
+    for (needles, short) in [
+        (&["chatgpt codex"][..], "Codex"),
+        (&["antigravity 1", "antigravity"][..], "AG1"),
+        (&["claude code"][..], "Claude"),
+    ] {
+        if let Some(acc) = snap
+            .accounts
+            .iter()
+            .find(|a| needles.iter().any(|n| a.label.eq_ignore_ascii_case(n)))
+        {
+            if acc.five_hour.is_quota {
+                if let Some(left) = acc.five_hour.pct_left {
+                    parts.push(format!("{short} {} left", fmt_pct(left)));
+                }
+            }
+        }
+    }
+    parts.join("  ·  ")
+}
+
+/// Compact pill tuple for the Dynamic Island: `(short_label, window_tag, value_text, bar_frac, kind)`.
+/// Emits Claude, Codex, and Antigravity status indicators for the Dynamic Island.
+pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String, f32, BarKind)>, BarKind) {
+    fn pick_window(acc: &AccountUsage) -> Option<(&WindowUsage, &'static str)> {
+        if acc.five_hour.is_quota && acc.five_hour.pct_left.is_some() {
+            Some((&acc.five_hour, "5H"))
+        } else if acc.weekly.is_quota && acc.weekly.pct_left.is_some() {
+            Some((&acc.weekly, "7D"))
+        } else {
+            None
+        }
+    }
+    let mut pills = Vec::new();
+    let mut worst = BarKind::Share;
+
+    let slots: [(&[&str], &str); 3] = [
+        (&["claude code"], "CL"),
+        (&["chatgpt codex"], "CX"),
+        (&["antigravity"], "AG"),
+    ];
+
+    for (needles, short) in slots {
+        let Some(acc) = snap
+            .accounts
+            .iter()
+            .find(|a| needles.iter().any(|n| a.label.eq_ignore_ascii_case(n)))
+        else {
+            continue;
+        };
+        if let Some((w, tag)) = pick_window(acc) {
+            if let Some(left) = w.pct_left {
+                let used = w.pct_used.unwrap_or((100.0 - left).clamp(0.0, 100.0));
+                let kind = if used >= snap.critical_pct {
+                    BarKind::Critical
+                } else if used >= snap.warning_pct {
+                    BarKind::Warning
+                } else {
+                    BarKind::Ok
+                };
+                if kind > worst {
+                    worst = kind;
+                }
+                pills.push((short.to_string(), tag, fmt_pct(left), (left / 100.0).clamp(0.0, 1.0) as f32, kind));
+                continue;
+            }
+        }
+        // Account is present but has no quota reading yet — show honestly as "—" without inventing a %.
+        pills.push((short.to_string(), "", "—".to_string(), 0.0, BarKind::Share));
+    }
+    (pills, worst)
+}
+
+/// Human-friendly short age label (e.g. "just now", "4m ago", "2h ago").
+pub fn fmt_age(captured_at: i64) -> Option<String> {
+    if captured_at <= 0 {
+        return None;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let secs = (now - captured_at).max(0);
+    if secs < 60 {
+        Some("just now".to_string())
+    } else if secs < 3_600 {
+        Some(format!("{}m ago", secs / 60))
+    } else if secs < 86_400 {
+        Some(format!("{}h ago", secs / 3_600))
+    } else {
+        Some(format!("{}d ago", secs / 86_400))
+    }
+}

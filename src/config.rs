@@ -1,0 +1,469 @@
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub general: GeneralConfig,
+    #[serde(default)]
+    pub pages: Vec<PageConfig>,
+    #[serde(default)]
+    pub monitor: MonitorConfig,
+}
+
+/// What the built-in usage and limit monitor reads.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    pub utc_offset_hours: f64,
+    pub warning_pct: f64,
+    pub critical_pct: f64,
+    pub token_basis: String,
+    pub accounts: Vec<MonitorAccount>,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            utc_offset_hours: 5.0,
+            warning_pct: 75.0,
+            critical_pct: 90.0,
+            token_basis: "total".into(),
+            accounts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorAccount {
+    pub label: String,
+    /// claude, codex, antigravity, gemini, deepai, opencode or lmstudio
+    pub kind: String,
+    /// Log folder, database file, or the Antigravity profile home.
+    pub path: String,
+    /// Path to agy.exe, if not in the default place.
+    pub cli: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub theme: String,
+    pub hotkey: String,
+    pub edge_button: EdgePosition,
+    pub edge_y_ratio: f32,
+    pub edge_width: f32,
+    pub edge_height: f32,
+    pub panel_anchor: String,
+    pub panel_width: f32,
+    pub panel_height: f32,
+    pub columns: usize,
+    pub terminal: String,
+    pub hide_missing: bool,
+    pub scan_start_menu: bool,
+    pub show_all_apps_page: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgePosition {
+    Left,
+    Right,
+    Island,
+    Hidden,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PageConfig {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default = "default_icon")]
+    pub icon: String,
+    #[serde(default)]
+    pub accent: String,
+    #[serde(default)]
+    pub items: Vec<ItemConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemConfig {
+    pub name: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub kind: ItemKind,
+    pub target: String,
+    #[serde(default)]
+    pub args: String,
+    #[serde(default)]
+    pub workdir: String,
+    #[serde(default)]
+    pub section: String,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub accent: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub badge_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemKind {
+    #[default]
+    App,
+    Cli,
+    Uwp,
+    Url,
+    System,
+}
+
+fn default_icon() -> String {
+    "grid".to_string()
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            hotkey: "Alt+Space".to_string(),
+            edge_button: EdgePosition::Island,
+            edge_y_ratio: 0.0,
+            edge_width: 16.0,
+            edge_height: 100.0,
+            panel_anchor: "top-center".to_string(),
+            panel_width: 920.0,
+            panel_height: 640.0,
+            columns: 3,
+            terminal: "pwsh".to_string(),
+            hide_missing: false,
+            scan_start_menu: true,
+            show_all_apps_page: true,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            general: GeneralConfig::default(),
+            pages: Vec::new(),
+            monitor: MonitorConfig::default(),
+        }
+    }
+}
+
+pub fn built_in_default_config() -> Config {
+    toml::from_str(DEFAULT_CONFIG_TOML).unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ParsedHotkey {
+    pub modifiers: HOT_KEY_MODIFIERS,
+    pub vk: u32,
+}
+
+pub fn parse_hotkey(spec: &str) -> Option<ParsedHotkey> {
+    let mut mods = MOD_NOREPEAT;
+    let mut vk: Option<u32> = None;
+    for raw in spec.split('+') {
+        let tok = raw.trim().to_ascii_lowercase();
+        match tok.as_str() {
+            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" | "meta" => mods |= MOD_WIN,
+            "space" => vk = Some(0x20),
+            "tab" => vk = Some(0x09),
+            "enter" | "return" => vk = Some(0x0D),
+            "esc" | "escape" => vk = Some(0x1B),
+            "grave" | "`" | "tilde" => vk = Some(0xC0),
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_lowercase() {
+                    vk = Some((b - b'a' + b'A') as u32);
+                } else if b.is_ascii_digit() {
+                    vk = Some(b as u32);
+                } else {
+                    return None;
+                }
+            }
+            s if s.starts_with('f') => {
+                let num: u32 = s[1..].parse().ok()?;
+                if (1..=24).contains(&num) {
+                    vk = Some(0x6F + num);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(ParsedHotkey {
+        modifiers: mods,
+        vk: vk?,
+    })
+}
+
+/// Expands `%VAR%` environment variables (e.g. `%LOCALAPPDATA%`, `%PROGRAMFILES%`, `%USERPROFILE%`).
+pub fn expand_env(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '%') {
+                let key: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                if !key.is_empty() {
+                    if let Ok(val) = env::var(&key) {
+                        out.push_str(&val);
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Resolves where `config.toml` should be read from / saved to.
+/// Prefers portable `<exe_dir>\config.toml`, then `%APPDATA%\LaunchDeck\config.toml`.
+pub fn resolve_config_path() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("config.toml");
+            if portable.exists() {
+                return portable;
+            }
+            // Also check two levels up when running from target/release/
+            if let Some(p1) = dir.parent() {
+                if let Some(p2) = p1.parent() {
+                    let repo_cfg = p2.join("config.toml");
+                    if repo_cfg.exists() {
+                        return repo_cfg;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(appdata) = env::var("APPDATA") {
+        let p = PathBuf::from(appdata).join("LaunchDeck").join("config.toml");
+        if p.exists() {
+            return p;
+        }
+        return p;
+    }
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("config.toml")))
+        .unwrap_or_else(|| PathBuf::from("config.toml"))
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("cfg")
+    ));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("create tmp failed: {e}"))?;
+        f.write_all(bytes).map_err(|e| format!("write tmp failed: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync tmp failed: {e}"))?;
+    }
+    let src: Vec<u16> = OsStr::new(&tmp).encode_wide().chain(std::iter::once(0)).collect();
+    let dst: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+    let mut moved = Err(());
+    for attempt in 0..4 {
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if res.is_ok() {
+            moved = Ok(());
+            break;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    if moved.is_err() {
+        // Last-resort rename without deleting destination first so readers never see a missing file.
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("replace failed: {e}")
+        })?;
+    }
+    Ok(())
+}
+
+/// Loads config from `path`, returning the effective writable path (falling back to `%APPDATA%`
+/// if `path` does not exist and its directory is read-only).
+pub fn load_or_create_config_path(path: PathBuf) -> (PathBuf, Config, Option<String>) {
+    if !path.exists() {
+        if atomic_write(&path, DEFAULT_CONFIG_TOML.as_bytes()).is_err() {
+            // Fallback to %APPDATA%\LaunchDeck\config.toml if exe_dir is read-only.
+            if let Ok(appdata) = env::var("APPDATA") {
+                let alt = PathBuf::from(appdata).join("LaunchDeck").join("config.toml");
+                if atomic_write(&alt, DEFAULT_CONFIG_TOML.as_bytes()).is_ok() {
+                    return (alt, built_in_default_config(), None);
+                }
+            }
+        }
+        return (path, built_in_default_config(), None);
+    }
+    let (cfg, err) = load_or_create_config(&path);
+    (path, cfg, err)
+}
+
+pub fn load_or_create_config(path: &Path) -> (Config, Option<String>) {
+    if !path.exists() {
+        if atomic_write(path, DEFAULT_CONFIG_TOML.as_bytes()).is_err() {
+            if let Ok(appdata) = env::var("APPDATA") {
+                let alt = PathBuf::from(appdata).join("LaunchDeck").join("config.toml");
+                let _ = atomic_write(&alt, DEFAULT_CONFIG_TOML.as_bytes());
+            }
+        }
+        return (built_in_default_config(), None);
+    }
+    match fs::read_to_string(path) {
+        Ok(raw) => match toml::from_str::<Config>(&raw) {
+            Ok(mut cfg) => {
+                sanitize_config(&mut cfg);
+                (cfg, None)
+            }
+            Err(e) => {
+                // Preserve broken user config instead of ever overwriting it silently.
+                let backup = path.with_extension("toml.corrupt");
+                let backup_note = if backup.exists() {
+                    "backup already exists as config.toml.corrupt".to_string()
+                } else if fs::copy(path, &backup).is_ok() {
+                    "backup saved as config.toml.corrupt".to_string()
+                } else {
+                    "backup copy failed; original left untouched".to_string()
+                };
+                (
+                    built_in_default_config(),
+                    Some(format!(
+                        "config.toml could not be parsed ({backup_note}). Using defaults — press the sliders button to fix. ({e})"
+                    )),
+                )
+            }
+        },
+        Err(e) => (
+            built_in_default_config(),
+            Some(format!("config.toml could not be read: {e}. Using defaults.")),
+        ),
+    }
+}
+
+pub fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
+    let body = toml::to_string_pretty(cfg).map_err(|e| format!("serialize failed: {e}"))?;
+    atomic_write(path, body.as_bytes())
+}
+
+fn sanitize_config(cfg: &mut Config) {
+    cfg.general.edge_y_ratio = cfg.general.edge_y_ratio.clamp(0.0, 1.0);
+    cfg.general.edge_width = cfg.general.edge_width.clamp(8.0, 48.0);
+    cfg.general.edge_height = cfg.general.edge_height.clamp(48.0, 260.0);
+    cfg.general.panel_width = cfg.general.panel_width.clamp(680.0, 1440.0);
+    cfg.general.panel_height = cfg.general.panel_height.clamp(440.0, 960.0);
+    cfg.general.columns = cfg.general.columns.clamp(2, 5);
+    let anchor = cfg.general.panel_anchor.trim().to_ascii_lowercase();
+    let valid_anchor = matches!(
+        anchor.as_str(),
+        "top-center" | "island" | "top-left" | "top-right" | "bottom-left" | "bottom-right" | "center" | "edge"
+    );
+    if !valid_anchor {
+        cfg.general.panel_anchor = if cfg.general.edge_button == EdgePosition::Island {
+            "top-center".to_string()
+        } else {
+            "top-left".to_string()
+        };
+    }
+}
+
+pub fn item_exists(item: &ItemConfig) -> bool {
+    match item.kind {
+        ItemKind::Url | ItemKind::System => true,
+        ItemKind::Uwp => uwp_exists(&item.target),
+        ItemKind::Cli => {
+            let expanded = expand_env(&item.target);
+            let p = Path::new(&expanded);
+            if p.components().count() > 1 {
+                return p.exists();
+            }
+            which_exists(&expanded)
+        }
+        ItemKind::App => {
+            let expanded = expand_env(&item.target);
+            if expanded.contains(":\\") || expanded.starts_with("\\\\") {
+                Path::new(&expanded).exists()
+            } else {
+                which_exists(&expanded)
+            }
+        }
+    }
+}
+
+/// A Store app (`Family!App`) is installed for this user if its package folder exists.
+fn uwp_exists(target: &str) -> bool {
+    let Some((family, _)) = target.split_once('!') else { return true };
+    let family = family.rsplit('\\').next().unwrap_or(family);
+    env::var_os("LOCALAPPDATA")
+        .map_or(true, |d| Path::new(&d).join("Packages").join(family).is_dir())
+}
+
+pub fn which_exists(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.PS1".to_string());
+    let has_ext = Path::new(trimmed).extension().is_some();
+    for dir in env::split_paths(&path_var) {
+        if has_ext {
+            if dir.join(trimmed).is_file() {
+                return true;
+            }
+        } else {
+            for ext in pathext.split(';') {
+                let ext = ext.trim();
+                if !ext.is_empty() && dir.join(format!("{trimmed}{ext}")).is_file() {
+                    return true;
+                }
+            }
+            if dir.join(trimmed).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub const DEFAULT_CONFIG_TOML: &str = include_str!("../config.default.toml");

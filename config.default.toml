@@ -1,0 +1,1831 @@
+[general]
+theme = "dark"
+hotkey = "Alt+Space"
+edge_button = "island"
+edge_y_ratio = 0.0
+edge_width = 16.0
+edge_height = 104.0
+panel_anchor = "top-center"
+panel_width = 920.0
+panel_height = 640.0
+columns = 3
+terminal = "pwsh"
+hide_missing = true
+scan_start_menu = true
+show_all_apps_page = true
+
+[[pages]]
+id = "tools"
+title = "Tools"
+subtitle = "Direct launchers for command-line tools, desktop apps & model studios · No background polling"
+icon = "spark"
+accent = "#7C5CFF"
+
+[[pages.items]]
+name = "Claude Code"
+subtitle = "CLI coding tool"
+kind = "cli"
+target = "claude"
+args = ""
+workdir = ""
+section = "CLI Tools"
+badge = "CC"
+accent = "#D97757"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "Codex CLI"
+subtitle = "OpenAI coding CLI"
+kind = "cli"
+target = "codex"
+args = ""
+workdir = ""
+section = "CLI Tools"
+badge = "CX"
+accent = "#10A37F"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "OpenCode"
+subtitle = "Terminal assistant"
+kind = "cli"
+target = "opencode"
+args = ""
+workdir = ""
+section = "CLI Tools"
+badge = "OC"
+accent = "#60A5FA"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "Hermes CLI"
+subtitle = "Desktop assistant CLI"
+kind = "cli"
+target = '%LOCALAPPDATA%\Microsoft\WindowsApps\hermes.exe'
+args = ""
+workdir = ""
+section = "CLI Tools"
+badge = "HM"
+accent = "#A855F7"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Antigravity CLI"
+subtitle = "agy terminal tool"
+kind = "cli"
+target = '%LOCALAPPDATA%\agy\bin\agy.exe'
+args = ""
+workdir = ""
+section = "CLI Tools"
+badge = "AG"
+accent = "#4285F4"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Ollama CLI"
+subtitle = "Local LLM runner"
+kind = "cli"
+target = "ollama"
+args = "list"
+workdir = ""
+section = "CLI Tools"
+badge = "OL"
+accent = "#94A3B8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "LM Studio CLI"
+subtitle = "lms local models"
+kind = "cli"
+target = "lms"
+args = "status"
+workdir = ""
+section = "CLI Tools"
+badge = "LM"
+accent = "#8B5CF6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Unsloth CLI"
+subtitle = "Fine-tuning studio CLI"
+kind = "cli"
+target = "unsloth"
+args = ""
+workdir = ""
+section = "CLI Tools"
+badge = "US"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Claude"
+subtitle = "Desktop app"
+kind = "uwp"
+target = "AnthropicPBC.Claude_fnn82j28hfe8t!Claude"
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "CL"
+accent = "#D97757"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "ChatGPT"
+subtitle = "Desktop app"
+kind = "uwp"
+target = "OpenAI.Codex_2p2nqsd0c76g0!App"
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "GP"
+accent = "#10A37F"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "Antigravity"
+subtitle = "Task workspace"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe'
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "AG"
+accent = "#4285F4"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "Antigravity IDE"
+subtitle = "Code editor with chat"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe'
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "AG"
+accent = "#6366F1"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Hermes"
+subtitle = "Desktop assistant"
+kind = "app"
+target = '%LOCALAPPDATA%\hermes\hermes-agent\apps\desktop\release\win-unpacked\Hermes.exe'
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "HM"
+accent = "#A855F7"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "OpenCode Desktop"
+subtitle = "Coding desktop"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\@opencode-aidesktop\OpenCode.exe'
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "OC"
+accent = "#60A5FA"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Cursor"
+subtitle = "Coding IDE"
+kind = "app"
+target = '%PROGRAMFILES%\cursor\Cursor.exe'
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "CU"
+accent = "#38BDF8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Cline"
+subtitle = "Assistant app"
+kind = "app"
+target = '%LOCALAPPDATA%\Cline\cline-app.exe'
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "CL"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "DeepAI Code"
+subtitle = "Desktop coding app"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\deepai-code-desktop\DeepAI Code.exe'
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "DA"
+accent = "#EC4899"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Perplexity"
+subtitle = "Answer engine"
+kind = "uwp"
+target = "PerplexityAI.PerplexityApp_3jh4kjrg4dzr2!ai.perplexity.PerplexityPersonalComputer.Electron"
+args = ""
+workdir = ""
+section = "Desktop Tools"
+badge = "PX"
+accent = "#20B2AA"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "LM Studio"
+subtitle = "Local LLM studio"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\LM Studio\LM Studio.exe'
+args = ""
+workdir = ""
+section = "Local LLM Studios"
+badge = "LM"
+accent = "#8B5CF6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Ollama"
+subtitle = "Local model server"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Ollama\ollama app.exe'
+args = ""
+workdir = ""
+section = "Local LLM Studios"
+badge = "OL"
+accent = "#94A3B8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Jan"
+subtitle = "Offline model desktop"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Jan\Jan-Desktop.exe'
+args = ""
+workdir = ""
+section = "Local LLM Studios"
+badge = "JN"
+accent = "#60A5FA"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "MstyStudio"
+subtitle = "Local model workspace"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\MstyStudio\MstyStudio.exe'
+args = ""
+workdir = ""
+section = "Local LLM Studios"
+badge = "MS"
+accent = "#A78BFA"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Unsloth"
+subtitle = "Model training studio"
+kind = "app"
+target = '%LOCALAPPDATA%\Unsloth Studio (Desktop)\unsloth-studio.exe'
+args = ""
+workdir = ""
+section = "Local LLM Studios"
+badge = "US"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Gemini"
+subtitle = "Desktop app"
+kind = "app"
+target = '%LOCALAPPDATA%\Google\Gemini\Gemini.exe'
+args = ""
+workdir = ""
+section = "More Assistants"
+badge = "GM"
+accent = "#4285F4"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Kimi"
+subtitle = "Desktop assistant"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\kimi-desktop\Kimi.exe'
+args = ""
+workdir = ""
+section = "More Assistants"
+badge = "KM"
+accent = "#38BDF8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Qwen"
+subtitle = "Desktop assistant"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Qwen\Qwen.exe'
+args = ""
+workdir = ""
+section = "More Assistants"
+badge = "QW"
+accent = "#8B5CF6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Accomplish"
+subtitle = "Workflow desktop"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\@accomplishdesktop\Accomplish.exe'
+args = ""
+workdir = ""
+section = "More Assistants"
+badge = "AC"
+accent = "#F59E0B"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Bionic"
+subtitle = "Desktop assistant app"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Bionic\Bionic.exe'
+args = ""
+workdir = ""
+section = "More Assistants"
+badge = "BI"
+accent = "#14B8A6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "OpenWork"
+subtitle = "Assistant workspace"
+kind = "app"
+target = '%PROGRAMFILES%\OpenWork\openwork.exe'
+args = ""
+workdir = ""
+section = "More Assistants"
+badge = "OW"
+accent = "#60A5FA"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Copilot"
+subtitle = "Microsoft assistant"
+kind = "uwp"
+target = "Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe!Microsoft.MicrosoftOfficeHub"
+args = ""
+workdir = ""
+section = "More Assistants"
+badge = "CP"
+accent = "#3B82F6"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "tokengauge"
+title = "Limits"
+subtitle = "Usage & limits · Click a card to check that account"
+icon = "gauge"
+accent = "#14B8A6"
+
+[[pages.items]]
+name = "Check limits now"
+subtitle = "Claude and all Antigravity accounts"
+kind = "system"
+target = "builtin:check-limits"
+args = ""
+workdir = ""
+section = "Controls"
+badge = "CL"
+accent = "#14B8A6"
+pinned = true
+badge_only = true
+
+[[pages]]
+id = "dev"
+title = "Dev"
+subtitle = ""
+icon = "code"
+accent = "#38BDF8"
+
+[[pages.items]]
+name = "VS Code"
+subtitle = "Code editor"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe'
+args = ""
+workdir = ""
+section = "Editors & IDEs"
+badge = "VS"
+accent = "#007ACC"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "Cursor"
+subtitle = "Code editor with chat"
+kind = "app"
+target = '%PROGRAMFILES%\cursor\Cursor.exe'
+args = ""
+workdir = ""
+section = "Editors & IDEs"
+badge = "CU"
+accent = "#38BDF8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Antigravity IDE"
+subtitle = "IDE workspace"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe'
+args = ""
+workdir = ""
+section = "Editors & IDEs"
+badge = "AG"
+accent = "#6366F1"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Windows Terminal"
+subtitle = "Tabbed terminal"
+kind = "uwp"
+target = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+args = ""
+workdir = ""
+section = "Terminals"
+badge = "WT"
+accent = "#38BDF8"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "PowerShell 7"
+subtitle = "Modern shell"
+kind = "app"
+target = '%PROGRAMFILES%\PowerShell\7\pwsh.exe'
+args = "-WorkingDirectory ~"
+workdir = ""
+section = "Terminals"
+badge = "PS"
+accent = "#2563EB"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Git Bash"
+subtitle = "POSIX shell"
+kind = "app"
+target = '%PROGRAMFILES%\Git\git-bash.exe'
+args = "--cd-to-home"
+workdir = ""
+section = "Terminals"
+badge = "GB"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Command Prompt"
+subtitle = "cmd.exe"
+kind = "app"
+target = 'C:\Windows\System32\cmd.exe'
+args = ""
+workdir = ""
+section = "Terminals"
+badge = "CM"
+accent = "#94A3B8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Docker Desktop"
+subtitle = "Containers"
+kind = "app"
+target = '%PROGRAMFILES%\Docker\Docker\frontend\Docker Desktop.exe'
+args = ""
+workdir = ""
+section = "Infrastructure & Data"
+badge = "DK"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "DBeaver"
+subtitle = "Database client"
+kind = "app"
+target = '%LOCALAPPDATA%\DBeaver\dbeaver.exe'
+args = ""
+workdir = ""
+section = "Infrastructure & Data"
+badge = "DB"
+accent = "#A78BFA"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Wireshark"
+subtitle = "Packet analyzer"
+kind = "app"
+target = '%PROGRAMFILES%\Wireshark\Wireshark.exe'
+args = ""
+workdir = ""
+section = "Infrastructure & Data"
+badge = "WS"
+accent = "#0284C7"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Google Cloud SDK"
+subtitle = "gcloud shell"
+kind = "cli"
+target = "gcloud"
+args = "--version"
+workdir = ""
+section = "Infrastructure & Data"
+badge = "GC"
+accent = "#4285F4"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Node.js"
+subtitle = "JS runtime"
+kind = "cli"
+target = "node"
+args = ""
+workdir = ""
+section = "Runtimes"
+badge = "JS"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Python 3.14"
+subtitle = "REPL shell"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Python\Python314\python.exe'
+args = ""
+workdir = ""
+section = "Runtimes"
+badge = "PY"
+accent = "#EAB308"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Git GUI"
+subtitle = "Repository UI"
+kind = "app"
+target = '%PROGRAMFILES%\Git\cmd\git-gui.exe'
+args = ""
+workdir = ""
+section = "Runtimes"
+badge = "GT"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "research"
+title = "Research"
+subtitle = ""
+icon = "sigma"
+accent = "#10B981"
+
+[[pages.items]]
+name = "MATLAB R2026b"
+subtitle = "Numerical computing"
+kind = "app"
+target = '%PROGRAMFILES%\MATLAB\R2026b\bin\matlab.exe'
+args = ""
+workdir = ""
+section = "Math & Econometrics"
+badge = "ML"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "StataMP 18"
+subtitle = "Statistics & econ"
+kind = "app"
+target = '%PROGRAMFILES%\Stata18\StataMP-64.exe'
+args = ""
+workdir = ""
+section = "Math & Econometrics"
+badge = "ST"
+accent = "#3B82F6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "IBM SPSS 27"
+subtitle = "Statistical analysis"
+kind = "app"
+target = '%PROGRAMFILES%\IBM\SPSS\Statistics\27\stats.exe'
+args = ""
+workdir = ""
+section = "Math & Econometrics"
+badge = "SP"
+accent = "#2563EB"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "R 4.5.2"
+subtitle = "RGui desktop"
+kind = "app"
+target = '%PROGRAMFILES%\R\R-4.5.2\bin\x64\Rgui.exe'
+args = "--cd-to-userdocs"
+workdir = ""
+section = "Math & Econometrics"
+badge = "R"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "GAMS Studio"
+subtitle = "Optimization modeling"
+kind = "app"
+target = 'C:\GAMS\52\studio\studio.exe'
+args = ""
+workdir = ""
+section = "Math & Econometrics"
+badge = "GM"
+accent = "#10B981"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Octave GUI"
+subtitle = "GNU Octave 4.4"
+kind = "app"
+target = 'C:\Octave\Octave-4.4.1\octave.vbs'
+args = "--force-gui"
+workdir = ""
+section = "Math & Econometrics"
+badge = "OC"
+accent = "#14B8A6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Spyder 6"
+subtitle = "Scientific Python IDE"
+kind = "app"
+target = '%LOCALAPPDATA%\spyder-6\envs\spyder-runtime\Scripts\spyder.exe'
+args = ""
+workdir = ""
+section = "Python Science"
+badge = "SY"
+accent = "#EF4444"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Anaconda Navigator"
+subtitle = "Conda environments"
+kind = "app"
+target = '%USERPROFILE%\anaconda3\pythonw.exe'
+args = ""
+workdir = ""
+section = "Python Science"
+badge = "AN"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Jupyter Notebook"
+subtitle = "Interactive notebooks"
+kind = "cli"
+target = "jupyter"
+args = "notebook"
+workdir = ""
+section = "Python Science"
+badge = "JP"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "office"
+title = "Office"
+subtitle = ""
+icon = "doc"
+accent = "#F59E0B"
+
+[[pages.items]]
+name = "Obsidian"
+subtitle = "Knowledge vault"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Obsidian\Obsidian.exe'
+args = ""
+workdir = ""
+section = "Notes & Knowledge"
+badge = "OB"
+accent = "#8B5CF6"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "Notion"
+subtitle = "Docs & workspace"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Notion\Notion.exe'
+args = ""
+workdir = ""
+section = "Notes & Knowledge"
+badge = "NT"
+accent = "#94A3B8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Notepad++"
+subtitle = "Fast text editor"
+kind = "app"
+target = '%PROGRAMFILES%\Notepad++\notepad++.exe'
+args = ""
+workdir = ""
+section = "Notes & Knowledge"
+badge = "N+"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Sticky Notes"
+subtitle = "Quick notes"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft Office\root\Office16\ONENOTE.EXE'
+args = "/memoryWindow start"
+workdir = ""
+section = "Notes & Knowledge"
+badge = "SN"
+accent = "#F59E0B"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Word"
+subtitle = "Microsoft 365"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft Office\root\Office16\WINWORD.EXE'
+args = ""
+workdir = ""
+section = "Documents"
+badge = "W"
+accent = "#2563EB"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Excel"
+subtitle = "Spreadsheets"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft Office\root\Office16\EXCEL.EXE'
+args = ""
+workdir = ""
+section = "Documents"
+badge = "X"
+accent = "#16A34A"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "PowerPoint"
+subtitle = "Presentations"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft Office\root\Office16\POWERPNT.EXE'
+args = ""
+workdir = ""
+section = "Documents"
+badge = "P"
+accent = "#EA580C"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "ONLYOFFICE"
+subtitle = "Desktop editors"
+kind = "app"
+target = '%PROGRAMFILES%\ONLYOFFICE\DesktopEditors\DesktopEditors.exe'
+args = ""
+workdir = ""
+section = "Documents"
+badge = "OO"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Outlook"
+subtitle = "Classic mail"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft Office\root\Office16\OUTLOOK.EXE'
+args = ""
+workdir = ""
+section = "Documents"
+badge = "OL"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "OneNote"
+subtitle = "Notebooks"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft Office\root\Office16\ONENOTE.EXE'
+args = ""
+workdir = ""
+section = "Documents"
+badge = "ON"
+accent = "#A855F7"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Access"
+subtitle = "Desktop databases"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft Office\root\Office16\MSACCESS.EXE'
+args = ""
+workdir = ""
+section = "Documents"
+badge = "AC"
+accent = "#DC2626"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Publisher"
+subtitle = "Page layout"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft Office\root\Office16\MSPUB.EXE'
+args = ""
+workdir = ""
+section = "Documents"
+badge = "PB"
+accent = "#0D9488"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "web-comms"
+title = "Web & Comms"
+subtitle = ""
+icon = "globe"
+accent = "#EC4899"
+
+[[pages.items]]
+name = "Google Chrome"
+subtitle = "Web browser"
+kind = "app"
+target = '%PROGRAMFILES%\Google\Chrome\Application\chrome.exe'
+args = ""
+workdir = ""
+section = "Browsers"
+badge = "CH"
+accent = "#4285F4"
+pinned = true
+badge_only = false
+
+[[pages.items]]
+name = "Microsoft Edge"
+subtitle = "Web browser"
+kind = "app"
+target = '%PROGRAMFILES(X86)%\Microsoft\Edge\Application\msedge.exe'
+args = ""
+workdir = ""
+section = "Browsers"
+badge = "ED"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Telegram"
+subtitle = "Messaging"
+kind = "uwp"
+target = "TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm!Telegram.TelegramDesktop.Store"
+args = ""
+workdir = ""
+section = "Messaging & Calls"
+badge = "TG"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Signal"
+subtitle = "Encrypted chat"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\signal-desktop\Signal.exe'
+args = ""
+workdir = ""
+section = "Messaging & Calls"
+badge = "SG"
+accent = "#3B82F6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "WhatsApp"
+subtitle = "Messaging"
+kind = "uwp"
+target = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+args = ""
+workdir = ""
+section = "Messaging & Calls"
+badge = "WA"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Zoom Workplace"
+subtitle = "Video meetings"
+kind = "app"
+target = '%APPDATA%\Zoom\bin\Zoom.exe'
+args = ""
+workdir = ""
+section = "Messaging & Calls"
+badge = "ZM"
+accent = "#2563EB"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "AnyDesk"
+subtitle = "Remote desktop"
+kind = "app"
+target = '%PROGRAMFILES(X86)%\AnyDesk\AnyDesk.exe'
+args = ""
+workdir = ""
+section = "Media & Transfer"
+badge = "AD"
+accent = "#EF4444"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Free Download Mgr"
+subtitle = "Download manager"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Softdeluxe\Free Download Manager\fdm.exe'
+args = ""
+workdir = ""
+section = "Media & Transfer"
+badge = "FD"
+accent = "#38BDF8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Spotify"
+subtitle = "Music streaming"
+kind = "uwp"
+target = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+args = ""
+workdir = ""
+section = "Media & Transfer"
+badge = "SP"
+accent = "#1DB954"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "system"
+title = "System"
+subtitle = ""
+icon = "gear"
+accent = "#94A3B8"
+
+[[pages.items]]
+name = "File Explorer"
+subtitle = "Browse files"
+kind = "system"
+target = "builtin:explorer"
+args = ""
+workdir = ""
+section = "Files & Cloud"
+badge = "FE"
+accent = "#F59E0B"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Total Commander"
+subtitle = "Dual-pane manager"
+kind = "app"
+target = '%PROGRAMFILES%\totalcmd\TOTALCMD64.EXE'
+args = ""
+workdir = ""
+section = "Files & Cloud"
+badge = "TC"
+accent = "#60A5FA"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "7-Zip"
+subtitle = "Archive manager"
+kind = "app"
+target = '%PROGRAMFILES%\7-Zip\7zFM.exe'
+args = ""
+workdir = ""
+section = "Files & Cloud"
+badge = "7Z"
+accent = "#94A3B8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Google Drive"
+subtitle = "Cloud storage"
+kind = "app"
+target = '%PROGRAMFILES%\Google\Drive File Stream\135.0.1.0\GoogleDriveFS.exe'
+args = ""
+workdir = ""
+section = "Files & Cloud"
+badge = "GD"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Nextcloud"
+subtitle = "Sync client"
+kind = "app"
+target = '%PROGRAMFILES%\Nextcloud\nextcloud.exe'
+args = ""
+workdir = ""
+section = "Files & Cloud"
+badge = "NC"
+accent = "#0284C7"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "OneDrive"
+subtitle = "Cloud storage"
+kind = "app"
+target = '%PROGRAMFILES%\Microsoft OneDrive\OneDrive.exe'
+args = ""
+workdir = ""
+section = "Files & Cloud"
+badge = "OD"
+accent = "#2563EB"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Tailscale"
+subtitle = "Mesh VPN"
+kind = "app"
+target = '%PROGRAMFILES%\Tailscale\tailscale-ipn.exe'
+args = ""
+workdir = ""
+section = "Network & Monitoring"
+badge = "TS"
+accent = "#94A3B8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "NordVPN"
+subtitle = "VPN client"
+kind = "app"
+target = '%PROGRAMFILES%\NordVPN\NordVPN.exe'
+args = ""
+workdir = ""
+section = "Network & Monitoring"
+badge = "NV"
+accent = "#3B82F6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "HWiNFO64"
+subtitle = "Hardware sensors"
+kind = "app"
+target = '%PROGRAMFILES%\HWiNFO64\HWiNFO64.EXE'
+args = ""
+workdir = ""
+section = "Network & Monitoring"
+badge = "HW"
+accent = "#10B981"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "CrystalDiskMark 9"
+subtitle = "Disk benchmark"
+kind = "app"
+target = '%PROGRAMFILES%\CrystalDiskMark9\DiskMark64.exe'
+args = ""
+workdir = ""
+section = "Network & Monitoring"
+badge = "CD"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Task Manager"
+subtitle = "Processes & perf"
+kind = "system"
+target = "builtin:taskmgr"
+args = ""
+workdir = ""
+section = "Windows Admin"
+badge = "TM"
+accent = "#38BDF8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Settings"
+subtitle = "Windows Settings"
+kind = "system"
+target = "builtin:settings"
+args = ""
+workdir = ""
+section = "Windows Admin"
+badge = "ST"
+accent = "#60A5FA"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Control Panel"
+subtitle = "Legacy settings"
+kind = "system"
+target = "builtin:control"
+args = ""
+workdir = ""
+section = "Windows Admin"
+badge = "CP"
+accent = "#94A3B8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Calculator"
+subtitle = "Windows Calculator"
+kind = "uwp"
+target = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+args = ""
+workdir = ""
+section = "Windows Admin"
+badge = "CA"
+accent = "#94A3B8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Snipping Tool"
+subtitle = "Screenshots"
+kind = "uwp"
+target = "Microsoft.ScreenSketch_8wekyb3d8bbwe!App"
+args = ""
+workdir = ""
+section = "Windows Admin"
+badge = "SN"
+accent = "#38BDF8"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Registry Editor"
+subtitle = "regedit.exe"
+kind = "app"
+target = 'C:\Windows\regedit.exe'
+args = ""
+workdir = ""
+section = "Windows Admin"
+badge = "RG"
+accent = "#F59E0B"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Resource Monitor"
+subtitle = "perfmon /res"
+kind = "app"
+target = 'C:\Windows\System32\perfmon.exe'
+args = "/res"
+workdir = ""
+section = "Windows Admin"
+badge = "RM"
+accent = "#10B981"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Lock PC"
+subtitle = "Lock workstation"
+kind = "system"
+target = "builtin:lock"
+args = ""
+workdir = ""
+section = "Windows Admin"
+badge = "LK"
+accent = "#EF4444"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "design"
+title = "Design & Media"
+subtitle = "Graphics, 3D, video and audio studios"
+icon = "spark"
+accent = "#EC4899"
+
+[[pages.items]]
+name = "Figma"
+subtitle = "UI & product design"
+kind = "app"
+target = '%LOCALAPPDATA%\Figma\Figma.exe'
+args = ""
+workdir = ""
+section = "Graphics & UI"
+badge = "FG"
+accent = "#EC4899"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Blender"
+subtitle = "3D creation suite"
+kind = "app"
+target = '%PROGRAMFILES%\Blender Foundation\Blender 4.3\blender-launcher.exe'
+args = ""
+workdir = ""
+section = "Graphics & UI"
+badge = "BL"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "GIMP"
+subtitle = "Image editor"
+kind = "app"
+target = '%PROGRAMFILES%\GIMP 2\bin\gimp-2.10.exe'
+args = ""
+workdir = ""
+section = "Graphics & UI"
+badge = "GP"
+accent = "#8B5CF6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Inkscape"
+subtitle = "Vector graphics"
+kind = "app"
+target = '%PROGRAMFILES%\Inkscape\bin\inkscape.exe'
+args = ""
+workdir = ""
+section = "Graphics & UI"
+badge = "IN"
+accent = "#334155"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Paint.NET"
+subtitle = "Photo & image editor"
+kind = "app"
+target = '%PROGRAMFILES%\paint.net\PaintDotNet.exe'
+args = ""
+workdir = ""
+section = "Graphics & UI"
+badge = "PN"
+accent = "#3B82F6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "OBS Studio"
+subtitle = "Recording & streaming"
+kind = "app"
+target = '%PROGRAMFILES%\obs-studio\bin\64bit\obs64.exe'
+args = ""
+workdir = '%PROGRAMFILES%\obs-studio\bin\64bit'
+section = "Video & Audio"
+badge = "OB"
+accent = "#6366F1"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "VLC Media Player"
+subtitle = "Video & audio player"
+kind = "app"
+target = '%PROGRAMFILES%\VideoLAN\VLC\vlc.exe'
+args = ""
+workdir = ""
+section = "Video & Audio"
+badge = "VL"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "DaVinci Resolve"
+subtitle = "Video editing & color"
+kind = "app"
+target = '%PROGRAMFILES%\Blackmagic Design\DaVinci Resolve\Resolve.exe'
+args = ""
+workdir = ""
+section = "Video & Audio"
+badge = "DV"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Audacity"
+subtitle = "Audio editor"
+kind = "app"
+target = '%PROGRAMFILES%\Audacity\Audacity.exe'
+args = ""
+workdir = ""
+section = "Video & Audio"
+badge = "AU"
+accent = "#2563EB"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "HandBrake"
+subtitle = "Video transcoder"
+kind = "app"
+target = '%PROGRAMFILES%\HandBrake\HandBrake.exe'
+args = ""
+workdir = ""
+section = "Video & Audio"
+badge = "HB"
+accent = "#10B981"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "data"
+title = "Data & API"
+subtitle = "Database clients and API debugging tools"
+icon = "code"
+accent = "#06B6D4"
+
+[[pages.items]]
+name = "DBeaver"
+subtitle = "Universal DB client"
+kind = "app"
+target = '%LOCALAPPDATA%\DBeaver\dbeaver.exe'
+args = ""
+workdir = ""
+section = "Databases"
+badge = "DB"
+accent = "#06B6D4"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "pgAdmin 4"
+subtitle = "PostgreSQL manager"
+kind = "app"
+target = '%PROGRAMFILES%\pgAdmin 4\runtime\pgAdmin4.exe'
+args = ""
+workdir = ""
+section = "Databases"
+badge = "PG"
+accent = "#3B82F6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "MongoDB Compass"
+subtitle = "MongoDB GUI"
+kind = "app"
+target = '%LOCALAPPDATA%\MongoDBCompass\MongoDBCompass.exe'
+args = ""
+workdir = ""
+section = "Databases"
+badge = "MG"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "HeidiSQL"
+subtitle = "SQL database client"
+kind = "app"
+target = '%PROGRAMFILES%\HeidiSQL\heidisql.exe'
+args = ""
+workdir = ""
+section = "Databases"
+badge = "HS"
+accent = "#10B981"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Postman"
+subtitle = "API testing client"
+kind = "app"
+target = '%LOCALAPPDATA%\Postman\Postman.exe'
+args = ""
+workdir = ""
+section = "API Clients"
+badge = "PM"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Insomnia"
+subtitle = "REST & GraphQL client"
+kind = "app"
+target = '%LOCALAPPDATA%\insomnia\Insomnia.exe'
+args = ""
+workdir = ""
+section = "API Clients"
+badge = "IS"
+accent = "#8B5CF6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Bruno"
+subtitle = "Open-source API client"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\bruno\Bruno.exe'
+args = ""
+workdir = ""
+section = "API Clients"
+badge = "BR"
+accent = "#F59E0B"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "security"
+title = "Security"
+subtitle = "Password managers and VPN clients"
+icon = "gear"
+accent = "#EF4444"
+
+[[pages.items]]
+name = "Bitwarden"
+subtitle = "Password manager"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\Bitwarden\Bitwarden.exe'
+args = ""
+workdir = ""
+section = "Passwords"
+badge = "BW"
+accent = "#2563EB"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "1Password"
+subtitle = "Password manager"
+kind = "app"
+target = '%LOCALAPPDATA%\1Password\app\8\1Password.exe'
+args = ""
+workdir = ""
+section = "Passwords"
+badge = "1P"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "KeePassXC"
+subtitle = "Local password vault"
+kind = "app"
+target = '%PROGRAMFILES%\KeePassXC\KeePassXC.exe'
+args = ""
+workdir = ""
+section = "Passwords"
+badge = "KP"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Proton VPN"
+subtitle = "Private VPN client"
+kind = "app"
+target = '%PROGRAMFILES%\Proton\VPN\ProtonVPN.Launcher.exe'
+args = ""
+workdir = ""
+section = "VPN"
+badge = "PV"
+accent = "#7C5CFF"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "WireGuard"
+subtitle = "VPN tunnel manager"
+kind = "app"
+target = '%PROGRAMFILES%\WireGuard\wireguard.exe'
+args = ""
+workdir = ""
+section = "VPN"
+badge = "WG"
+accent = "#EF4444"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Mullvad VPN"
+subtitle = "Private VPN client"
+kind = "app"
+target = '%PROGRAMFILES%\Mullvad VPN\Mullvad VPN.exe'
+args = ""
+workdir = ""
+section = "VPN"
+badge = "MV"
+accent = "#F59E0B"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "games"
+title = "Games"
+subtitle = "Game stores and launchers"
+icon = "star"
+accent = "#F59E0B"
+
+[[pages.items]]
+name = "Steam"
+subtitle = "PC game platform"
+kind = "app"
+target = '%PROGRAMFILES(X86)%\Steam\steam.exe'
+args = ""
+workdir = ""
+section = "Launchers"
+badge = "ST"
+accent = "#1E40AF"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Epic Games"
+subtitle = "Epic Games Launcher"
+kind = "app"
+target = '%PROGRAMFILES(X86)%\Epic Games\Launcher\Portal\Binaries\Win32\EpicGamesLauncher.exe'
+args = ""
+workdir = ""
+section = "Launchers"
+badge = "EG"
+accent = "#334155"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "GOG Galaxy"
+subtitle = "DRM-free game library"
+kind = "app"
+target = '%PROGRAMFILES(X86)%\GOG Galaxy\GalaxyClient.exe'
+args = ""
+workdir = ""
+section = "Launchers"
+badge = "GG"
+accent = "#8B5CF6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Battle.net"
+subtitle = "Blizzard launcher"
+kind = "app"
+target = '%PROGRAMFILES(X86)%\Battle.net\Battle.net Launcher.exe'
+args = ""
+workdir = ""
+section = "Launchers"
+badge = "BN"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Heroic Launcher"
+subtitle = "Epic, GOG & Amazon"
+kind = "app"
+target = '%LOCALAPPDATA%\Programs\heroic\Heroic.exe'
+args = ""
+workdir = ""
+section = "Launchers"
+badge = "HR"
+accent = "#F59E0B"
+pinned = false
+badge_only = false
+
+[[pages]]
+id = "utilities"
+title = "Utilities"
+subtitle = "Archives, screenshots, disk and everyday tools"
+icon = "grid"
+accent = "#64748B"
+
+[[pages.items]]
+name = "7-Zip"
+subtitle = "File archiver"
+kind = "app"
+target = '%PROGRAMFILES%\7-Zip\7zFM.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "7Z"
+accent = "#334155"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "WinRAR"
+subtitle = "Archive manager"
+kind = "app"
+target = '%PROGRAMFILES%\WinRAR\WinRAR.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "WR"
+accent = "#8B5CF6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "PowerToys"
+subtitle = "Windows power utilities"
+kind = "app"
+target = '%LOCALAPPDATA%\PowerToys\PowerToys.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "PT"
+accent = "#3B82F6"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Everything"
+subtitle = "Instant file search"
+kind = "app"
+target = '%PROGRAMFILES%\Everything\Everything.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "EV"
+accent = "#F97316"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "ShareX"
+subtitle = "Screenshots & capture"
+kind = "app"
+target = '%PROGRAMFILES%\ShareX\ShareX.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "SX"
+accent = "#0EA5E9"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Flameshot"
+subtitle = "Screenshot tool"
+kind = "app"
+target = '%PROGRAMFILES%\Flameshot\bin\flameshot.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "FS"
+accent = "#EC4899"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "WizTree"
+subtitle = "Fast disk analyzer"
+kind = "app"
+target = '%PROGRAMFILES%\WizTree\WizTree64.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "WT"
+accent = "#10B981"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "Notepad++"
+subtitle = "Lightweight text editor"
+kind = "app"
+target = '%PROGRAMFILES%\Notepad++\notepad++.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "NP"
+accent = "#22C55E"
+pinned = false
+badge_only = false
+
+[[pages.items]]
+name = "qBittorrent"
+subtitle = "Torrent client"
+kind = "app"
+target = '%PROGRAMFILES%\qBittorrent\qbittorrent.exe'
+args = ""
+workdir = ""
+section = "Everyday"
+badge = "QB"
+accent = "#2563EB"
+pinned = false
+badge_only = false
+
+# Built-in usage and limit monitor.
+[monitor]
+utc_offset_hours = 0.0      # install.ps1 sets this from the PC's time zone
+warning_pct = 75.0
+critical_pct = 90.0
+token_basis = "total"       # or "active" (input + output, without cache reads)
+
+[[monitor.accounts]]
+label = "Claude Code"
+kind = "claude"
+path = '%USERPROFILE%\.claude\projects'
+
+[[monitor.accounts]]
+label = "ChatGPT Codex"
+kind = "codex"
+path = '%USERPROFILE%\.codex\sessions'
+
+[[monitor.accounts]]
+label = "Antigravity"
+kind = "antigravity"
+path = '%USERPROFILE%'
+
+[[monitor.accounts]]
+label = "DeepAI Code"
+kind = "deepai"
+path = '%USERPROFILE%\.deepai-code\userdata\deepai\pi\deepai\sessions'
+
+[[monitor.accounts]]
+label = "Gemini CLI"
+kind = "gemini"
+path = '%USERPROFILE%\.gemini\tmp'
+
+[[monitor.accounts]]
+label = "OpenCode"
+kind = "opencode"
+path = '%USERPROFILE%\.local\share\opencode\opencode.db'
+
+[[monitor.accounts]]
+label = "LM Studio"
+kind = "lmstudio"
+path = '%USERPROFILE%\.lmstudio\conversations'

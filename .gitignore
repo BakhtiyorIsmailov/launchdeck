@@ -1,0 +1,9 @@
+/target/
+/backup/
+/pending/
+config.toml
+usage-cache.tsv
+usage-cache.tsv.bak
+usage-files.tsv
+*.corrupt
+*.log
