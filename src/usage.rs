@@ -118,11 +118,44 @@ impl WindowUsage {
 }
 
 impl AccountUsage {
+    /// Returns `(gemini_min_left, claude_min_left)` across 5H and 7D when an account has both pools.
+    pub fn pool_split(&self) -> Option<(f64, f64)> {
+        let mut g_min: Option<f64> = None;
+        let mut c_min: Option<f64> = None;
+        for w in [&self.five_hour, &self.weekly] {
+            for (k, v) in &w.pools {
+                if k == "G" {
+                    g_min = Some(g_min.map_or(*v, |cur| cur.min(*v)));
+                } else if k == "C" {
+                    c_min = Some(c_min.map_or(*v, |cur| cur.min(*v)));
+                }
+            }
+        }
+        Some((g_min?, c_min?))
+    }
+
     pub fn to_display(&self, warning_pct: f64, critical_pct: f64, token_basis: &str) -> UsageDisplay {
         let use_active = token_basis.eq_ignore_ascii_case("active");
         let w5 = &self.five_hour;
         let ww = &self.weekly;
         let tok5 = if use_active { w5.active_tokens } else { w5.total_tokens };
+
+        if let Some((g_left, c_left)) = self.pool_split() {
+            let g_used = (100.0 - g_left).clamp(0.0, 100.0);
+            let c_used = (100.0 - c_left).clamp(0.0, 100.0);
+            let kind = if g_used >= critical_pct {
+                BarKind::Critical
+            } else if g_used >= warning_pct || c_used >= critical_pct {
+                BarKind::Warning
+            } else {
+                BarKind::Ok
+            };
+            return UsageDisplay {
+                text: format!("G {} · C {}", fmt_pct(g_left), fmt_pct(c_left)),
+                bar_frac: (g_left / 100.0).clamp(0.0, 1.0) as f32,
+                bar_kind: kind,
+            };
+        }
 
         if w5.is_quota {
             if let Some(left) = w5.pct_left {
@@ -343,6 +376,30 @@ pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String,
         else {
             continue;
         };
+        if let Some((g_left, c_left)) = acc.pool_split() {
+            // Multi-pool (Gemini + Claude/GPT): always split across BOTH 5H and 7D.
+            let g_clamped = g_left.clamp(0.0, 100.0);
+            let c_clamped = c_left.clamp(0.0, 100.0);
+            let g_used = 100.0 - g_clamped;
+            let c_used = 100.0 - c_clamped;
+            let kind = if g_used >= snap.critical_pct {
+                BarKind::Critical
+            } else if g_used >= snap.warning_pct || c_used >= snap.critical_pct {
+                BarKind::Warning
+            } else {
+                BarKind::Ok
+            };
+            if kind > worst {
+                worst = kind;
+            }
+            let val_text = format!(
+                "G{} C{}",
+                fmt_pct(g_clamped).trim_end_matches('%'),
+                fmt_pct(c_clamped).trim_end_matches('%')
+            );
+            pills.push((short.to_string(), "GC", val_text, (g_clamped / 100.0) as f32, kind));
+            continue;
+        }
         if let Some((w, tag)) = pick_window(acc) {
             if let Some(left) = w.pct_left {
                 let used = w.pct_used.unwrap_or((100.0 - left).clamp(0.0, 100.0));

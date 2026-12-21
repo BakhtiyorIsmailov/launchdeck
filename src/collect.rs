@@ -517,6 +517,14 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
         let name = ["name", "label", "id"].iter().map(|k| text(group, k)).find(|s| !s.is_empty()).unwrap_or("");
         let pool = if name.to_ascii_lowercase().contains("gemini") { "G" } else { "C" };
         for b in list(group, "buckets") {
+            let status_low = text(b, "status").to_ascii_lowercase();
+            let desc_low = text(b, "description").to_ascii_lowercase();
+            if matches!(b.get("disabled"), Some(Json::Bool(true)))
+                || status_low == "disabled"
+                || desc_low.contains("disabled")
+            {
+                continue;
+            }
             let Some(left) = b
                 .get("remaining_fraction")
                 .or_else(|| b.get("remainingFraction"))
@@ -532,6 +540,10 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
             let id = format!("{} {}", text(b, "id"), text(b, "name")).to_ascii_lowercase();
             let weekly = id.contains("week") || id.contains("7d") || reset - now > 12 * HOUR;
             let used = ((100.0 - left * 100.0) * 10.0).round() / 10.0;
+            // Disabled 5H buckets come back with no reset time and 0% used; skip them so they never look "100% left".
+            if !weekly && reset == 0 && used == 0.0 {
+                continue;
+            }
             found.push(Reading { account: acc.label.clone(), weekly, pool: pool.into(), used, reset, captured: now });
         }
     }
@@ -968,7 +980,12 @@ fn window(readings: &[Reading], account: &str, weekly: bool, latest: i64, critic
     let mut pools: BTreeMap<&str, &Reading> = BTreeMap::new();
     let current = readings
         .iter()
-        .filter(|r| r.account == account && r.weekly == weekly && (r.reset == 0 || r.reset > now));
+        .filter(|r| {
+            r.account == account
+                && r.weekly == weekly
+                && (r.reset == 0 || r.reset > now)
+                && !(!r.weekly && r.reset == 0 && r.used == 0.0 && r.pool == "C")
+        });
     for r in current {
         let worst = pools.entry(r.pool.as_str()).or_insert(r);
         if r.used > worst.used {
@@ -1142,7 +1159,7 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
             };
             match a.kind.as_str() {
                 "claude" => age > if asked { 30 } else { 300 },
-                "antigravity" => asked && age > 60, // avoids rate-limit locks
+                "antigravity" => asked && age > 15, // prevents rapid double-click spam
                 _ => false,
             }
         })
