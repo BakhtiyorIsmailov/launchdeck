@@ -542,7 +542,7 @@ impl AppState {
             if !cmd.is_empty() {
                 items.push(action_item(
                     format!("Run: {cmd}"),
-                    "Open in terminal · Enter or click to execute".to_string(),
+                    "Run in terminal · Enter to run".to_string(),
                     format!("action:term:{cmd}"),
                     ">_",
                     "#60A5FA",
@@ -554,7 +554,7 @@ impl AppState {
             if !wq.is_empty() {
                 items.push(action_item(
                     format!("Search web: {wq}"),
-                    "Open DuckDuckGo in default browser".to_string(),
+                    "Search DuckDuckGo in browser".to_string(),
                     format!("action:web:{wq}"),
                     "?",
                     "#34D399",
@@ -595,7 +595,7 @@ impl AppState {
                 };
                 items.push(action_item(
                     format!("Start {pretty} timer"),
-                    "Countdown shown in Dynamic Island (zero CPU when idle)".to_string(),
+                    "Countdown in Island · Enter".to_string(),
                     format!("action:timer:{secs}"),
                     "TM",
                     "#F59E0B",
@@ -606,8 +606,8 @@ impl AppState {
             let city = city.trim();
             if !city.is_empty() {
                 items.push(action_item(
-                    format!("Set weather city: {city}"),
-                    "Enables Weather via Open-Meteo & fetches now".to_string(),
+                    format!("Weather: {city}"),
+                    "Enable Weather & fetch now".to_string(),
                     format!("action:city:{city}"),
                     "WX",
                     "#38BDF8",
@@ -619,7 +619,7 @@ impl AppState {
                 "Play / Pause Media".to_string(),
                 self.media.display_line(),
                 "action:media:toggle".to_string(),
-                "⏯",
+                "||",
                 "#22C55E",
                 false,
             ));
@@ -627,7 +627,7 @@ impl AppState {
                 "Next Track".to_string(),
                 "Skip forward".to_string(),
                 "action:media:next".to_string(),
-                "⏭",
+                ">>",
                 "#60A5FA",
                 false,
             ));
@@ -635,7 +635,7 @@ impl AppState {
                 "Previous Track".to_string(),
                 "Skip back".to_string(),
                 "action:media:prev".to_string(),
-                "⏮",
+                "<<",
                 "#60A5FA",
                 false,
             ));
@@ -643,15 +643,15 @@ impl AppState {
             for (pid, name) in list_processes(filt, 24) {
                 items.push(action_item(
                     name,
-                    format!("PID {pid} · Enter or click to terminate"),
+                    format!("PID {pid} · Enter to terminate"),
                     format!("action:kill:{pid}"),
                     "PID",
                     "#EF4444",
                     false,
                 ));
             }
-        } else if self.config.general.clipboard_history && q.starts_with("clip ") {
-            let filt = raw_q[5..].trim().to_lowercase();
+        } else if self.config.general.clipboard_history && (q == "clip" || q.starts_with("clip ")) {
+            let filt = raw_q.get(5..).unwrap_or("").trim().to_lowercase();
             for (i, c) in self.clipboard.items.iter().enumerate() {
                 if filt.is_empty() || c.text.to_lowercase().contains(&filt) {
                     items.push(action_item(

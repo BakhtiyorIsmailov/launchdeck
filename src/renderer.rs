@@ -515,7 +515,7 @@ impl Renderer {
         icon: WeatherIcon,
         cx: f32,
         cy: f32,
-        theme: &Theme,
+        cutout_bg: D2D1_COLOR_F,
     ) {
         let line = |x1: f32, y1: f32, x2: f32, y2: f32, c: D2D1_COLOR_F, w: f32| unsafe {
             brush.SetColor(&c);
@@ -533,7 +533,7 @@ impl Renderer {
             WeatherIcon::ClearNight => {
                 let moon = rgb(196, 181, 253);
                 fill_rr(rt, brush, RectF::new(cx - 4.0, cy - 4.0, 8.0, 8.0), 4.0, moon);
-                fill_rr(rt, brush, RectF::new(cx - 1.2, cy - 5.2, 6.8, 6.8), 3.4, theme.island_bg_hover);
+                fill_rr(rt, brush, RectF::new(cx - 1.2, cy - 5.2, 6.8, 6.8), 3.4, cutout_bg);
             }
             WeatherIcon::Rain => {
                 let c = rgb(148, 163, 184);
@@ -1133,10 +1133,11 @@ impl Renderer {
         }
         if let Some(wr) = state.layout.weather_pill_rect {
             let hov = state.hover == HitTarget::WeatherPill;
-            self.fill_round(wr, 8.0, if hov { theme.card_hover } else { theme.search_bg });
+            let pill_bg = if hov { theme.card_hover } else { theme.search_bg };
+            self.fill_round(wr, 8.0, pill_bg);
             self.stroke_round(wr, 8.0, if hov { theme.card_border_hover } else { theme.card_border }, 1.0);
             if let Some(w) = state.weather.as_ref().filter(|w| w.has_temp()) {
-                self.draw_weather_icon(&self.rt, &self.brush, w.icon(), wr.x + 17.0, wr.y + wr.h * 0.5, &theme);
+                self.draw_weather_icon(&self.rt, &self.brush, w.icon(), wr.x + 17.0, wr.y + wr.h * 0.5, pill_bg);
                 self.draw_text_tnum(
                     &w.temp_short(),
                     &self.fmt_btn,
@@ -1144,7 +1145,27 @@ impl Renderer {
                     theme.text_primary,
                 );
             } else {
-                let lbl = if state.weather_loading { "…" } else { "Set city" };
+                let lbl = if state.weather_loading {
+                    "…"
+                } else if let Some(w) = state.weather.as_ref().filter(|w| !w.error.is_empty()) {
+                    if w.error.to_ascii_lowercase().contains("not found") {
+                        "No city"
+                    } else if state.config.general.weather_city.trim().is_empty()
+                        && state.config.general.weather_lat == 0.0
+                        && state.config.general.weather_lon == 0.0
+                    {
+                        "Set city"
+                    } else {
+                        "Offline"
+                    }
+                } else if !state.config.general.weather_city.trim().is_empty()
+                    || state.config.general.weather_lat != 0.0
+                    || state.config.general.weather_lon != 0.0
+                {
+                    "Weather"
+                } else {
+                    "Set city"
+                };
                 self.draw_text(lbl, &self.fmt_pill, wr, theme.text_muted);
             }
         }
@@ -1790,7 +1811,7 @@ impl Renderer {
                     let wx_w = 136.0;
                     let wx_x = pill.right() - 14.0 - wx_w;
                     if let Some(w) = weather_ok {
-                        self.draw_weather_icon(&rt, &brush, w.icon(), wx_x + 10.0, ty + 9.0, &theme);
+                        self.draw_weather_icon(&rt, &brush, w.icon(), wx_x + 10.0, ty + 9.0, body_col);
                         let wtxt = format!("{} · {}", w.temp_short(), w.label());
                         self.draw_text_on(
                             &rt,
@@ -1804,13 +1825,16 @@ impl Renderer {
                     } else {
                         let wtxt = if state.weather_loading {
                             "Weather…".to_string()
+                        } else if let Some(err) = state.weather.as_ref().map(|w| w.error.as_str()).filter(|e| !e.is_empty()) {
+                            if err.to_ascii_lowercase().contains("not found") {
+                                "City not found".to_string()
+                            } else if err.chars().count() > 20 {
+                                format!("{}…", err.chars().take(19).collect::<String>())
+                            } else {
+                                err.to_string()
+                            }
                         } else {
-                            state
-                                .weather
-                                .as_ref()
-                                .map(|w| w.error.clone())
-                                .filter(|e| !e.is_empty())
-                                .unwrap_or_else(|| "Set city in Settings".into())
+                            "Set city in Settings".into()
                         };
                         self.draw_text_on(
                             &rt,

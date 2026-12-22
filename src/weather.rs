@@ -132,6 +132,19 @@ impl WeatherData {
         let unit = if self.is_fahrenheit { "F" } else { "C" };
         format!("{}°{unit}", self.temp.round() as i32)
     }
+
+    pub fn is_fresh_for(&self, city: &str, lat: f64, lon: f64, fahrenheit: bool, max_age_mins: u32) -> bool {
+        if !self.has_temp() || self.is_fahrenheit != fahrenheit {
+            return false;
+        }
+        let city_trim = city.trim();
+        let same_loc = if lat != 0.0 || lon != 0.0 {
+            (self.lat - lat).abs() < 0.01 && (self.lon - lon).abs() < 0.01
+        } else {
+            !city_trim.is_empty() && self.city.eq_ignore_ascii_case(city_trim)
+        };
+        same_loc && now_secs().saturating_sub(self.fetched_at) < (max_age_mins as i64) * 60
+    }
 }
 
 fn now_secs() -> i64 {
@@ -142,7 +155,7 @@ fn now_secs() -> i64 {
 }
 
 fn https_get(host: &str, path: &str) -> Result<String, String> {
-    let agent = wide_null("LaunchDeck/1.1");
+    let agent = wide_null("LaunchDeck/1.2");
     let whost = wide_null(host);
     let verb = wide_null("GET");
     let wpath = wide_null(path);
@@ -296,15 +309,7 @@ pub fn fetch_weather(
     }
     if !force {
         if let Some(ref c) = cached {
-            let same_city = if has_coords {
-                (c.lat - lat).abs() < 0.01 && (c.lon - lon).abs() < 0.01
-            } else {
-                c.city.eq_ignore_ascii_case(city_trim)
-            };
-            if same_city
-                && c.is_fahrenheit == fahrenheit
-                && now.saturating_sub(c.fetched_at) < (max_age_mins as i64) * 60
-            {
+            if c.is_fresh_for(city_trim, lat, lon, fahrenheit, max_age_mins) {
                 return Some(c.clone());
             }
         }

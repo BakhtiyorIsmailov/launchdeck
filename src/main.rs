@@ -87,11 +87,19 @@ pub fn spawn_weather_fetch(force: bool) {
         if !rt.state.config.general.show_weather {
             return None;
         }
+        let g = &rt.state.config.general;
+        let fahr = g.weather_unit == "fahrenheit";
+        if !force
+            && rt.state.weather.as_ref().is_some_and(|w| {
+                w.is_fresh_for(&g.weather_city, g.weather_lat, g.weather_lon, fahr, g.weather_refresh_mins)
+            })
+        {
+            return None;
+        }
         if WEATHER_FETCHING.swap(true, Ordering::SeqCst) {
             return None;
         }
         rt.state.weather_loading = true;
-        let g = &rt.state.config.general;
         let dir = rt.state.config_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         Some((
             rt.panel_hwnd.0 as isize,
@@ -99,7 +107,7 @@ pub fn spawn_weather_fetch(force: bool) {
             g.weather_city.clone(),
             g.weather_lat,
             g.weather_lon,
-            g.weather_unit == "fahrenheit",
+            fahr,
             g.weather_refresh_mins,
         ))
     });

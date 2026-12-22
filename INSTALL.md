@@ -28,4 +28,4 @@ Compare the output against `SHA256SUMS.txt` from the GitHub Release.
 - **Tiles**: Only common apps actually installed on your PC (`hide_missing = true`). Pages with no installed apps are hidden automatically.
 - **All Apps**: Live-scanned from your Windows Start Menu shortcuts.
 - **Limits**: Local usage and limits for tools detected in your `%USERPROFILE%`. Click **Check limits now** (or right-click the Dynamic Island → **Refresh Limits**) to query CLI limits on demand.
-- **Customize**: Click the sliders icon in the top bar (or edit `config.toml`) to add/edit pages, tiles, hotkey, or `edge_button` mode, then click **Reload**.
+- **Customize**: Open the **Settings** tab in the sidebar to toggle Clock, Media, Weather, Units, AI Limit LEDs, Theme, Pill/Notch style, Dots/Rings, Monitor, Clipboard History, RAM trim, and Store apps — or click the sliders icon to edit `config.toml` directly, then click **Reload**.

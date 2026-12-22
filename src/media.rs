@@ -6,9 +6,7 @@ use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
@@ -48,7 +46,6 @@ fn send_media_key(vk: u8) {
     unsafe {
         keybd_event(vk, 0, Default::default(), 0);
         keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
-        let _ = VIRTUAL_KEY(vk as u16);
     }
 }
 
@@ -171,6 +168,7 @@ unsafe extern "system" fn enum_media_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             .or_else(|| title.strip_suffix(" - Microsoft Edge"))
             .or_else(|| title.strip_suffix(" — Mozilla Firefox"))
             .or_else(|| title.strip_suffix(" - Brave"))
+            .or_else(|| title.strip_suffix(" - Opera"))
             .unwrap_or(title);
         if let Some(name) = stripped.strip_suffix(" - YouTube Music") {
             st.other = Some(MediaInfo {

@@ -8,7 +8,7 @@
 An ultra-lightweight native **Rust** Windows Start Menu, **Dynamic Island**, and **desktop AI token management**, zero WebView2, zero Electron.
 
 ## Why LaunchDeck?
-- **Native Win32 + Direct2D/DirectWrite**: Pure software rendering with zero GPU driver context overhead and zero browser runtime (`~944 KB` single `.exe`).
+- **Native Win32 + Direct2D/DirectWrite**: Pure software rendering with zero GPU driver context overhead and zero browser runtime (`~1.0 MB` single `.exe`).
 - **0.00% idle CPU**: Event-driven `GetMessageW` loop with zero background polling loops or resting timers.
 - **Tiny memory footprint**: Releases panel surfaces and icon cache on hide and trims the idle working set (`trim_ram_on_hide = true`).
 - **Unified Glossy Obsidian UI & 6 Themes**: *Obsidian (Default)*, *OLED Black*, *Frosted Glass*, *Midnight*, *Slate*, and *Light* — matching specular glass highlights across both the Island and main panel.
@@ -23,7 +23,7 @@ An ultra-lightweight native **Rust** Windows Start Menu, **Dynamic Island**, and
   - **Drag-and-drop File Shelf** (reference-only, `CF_HDROP` copy-file support).
   - **Opt-in Memory-Only Clipboard History** (`clipboard_history = true`, skips KeePass / Bitwarden / 1Password / cloud-excluded items).
   - **On-Demand Focus / Pomodoro Timer** (`t 25m` — `KillTimer` immediately at rest).
-- **Instant Search & Command Prefixes**: `=` calculator, `>` run shell command, `?` web search (DuckDuckGo), `t 25m` focus timer, `city <name>` set weather city, `media` / `spotify` playback shortcuts, `kill <name>` process list/terminate, `clip <filter>` clipboard search, plus optional native `shell:AppsFolder` UWP indexing (`scan_uwp_apps = false`).
+- **Instant Search & Command Prefixes**: `=` calculator, `>` run shell command, `?` web search (DuckDuckGo), `t 25m` focus timer, `city <name>` set weather city, `media` / `spotify` playback shortcuts, `kill <name>` process list/terminate, `clip [filter]` clipboard search, plus optional native `shell:AppsFolder` UWP indexing (`scan_uwp_apps = false`).
 - **Built-in Local Usage & Limit Monitor**: Zero-token local log tallying (`usage-files.tsv`, cached `winsqlite3.dll`), best-headroom hint, `5H`/`7D` reset countdowns, tabular numerals, stale (`~`) / cached markers, and configurable `short` / `match_items` under `[monitor.accounts]`.
 
 ## Install
@@ -66,14 +66,14 @@ Output: `target\release\launchdeck.exe`. Pass `--hidden` on startup to launch si
 - Atomic saves (`.tmp` + `sync_all()` + `MoveFileExW` retry) with automatic backup to `config.toml.corrupt` if a manual edit fails to parse.
 
 ## Privacy & Security
-- **Zero telemetry, zero analytics, zero network calls** from LaunchDeck itself.
+- **Zero telemetry, zero analytics, and zero network calls by default** (optional keyless Open-Meteo HTTPS only when you enable Weather and configure a city/coordinates).
 - **Never reads credentials, cookies, or Windows Credential Manager entries.**
 - **Unsigned binary notice**: Release binaries are built publicly via [GitHub Actions](.github/workflows/release.yml) with `SHA256SUMS.txt`. Because the executable is not code-signed yet, Windows SmartScreen or Smart App Control may warn on first run — you can verify the SHA-256 hash or build from source in one command.
 
 ## Code Signing Policy
 - **Free code signing** is planned / provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application pending).
 - **Roles**: Committer, reviewer, and approver — `@BakhtiyorIsmailov` (solo maintainer). All signed binaries will be built strictly from tagged commits on `main` via public GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
-- **Privacy**: This project does not transmit any user data to external servers.
+- **Privacy**: This project does not transmit telemetry or user data to external servers (optional Weather sends only city/coordinates to Open-Meteo when enabled).
 
 ## License
 [MIT](LICENSE) © 2026 Bakhtiyor Ismailov

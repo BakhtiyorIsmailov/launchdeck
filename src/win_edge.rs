@@ -780,6 +780,7 @@ pub unsafe extern "system" fn edge_wnd_proc(
                 if rt.state.config.general.edge_button == EdgePosition::Island {
                     rt.state.island_morph = 0.0;
                     rt.state.island_leave_pending = false;
+                    rt.state.edge_hovered = false;
                     let _ = KillTimer(hwnd, TIMER_ANIM);
                     let _ = KillTimer(hwnd, TIMER_LEAVE);
                     return Some(true);
