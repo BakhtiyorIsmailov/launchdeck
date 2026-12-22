@@ -737,33 +737,42 @@ fn read_codex_cached(
 ) -> Vec<Reading> {
     let mut files = Vec::new();
     walk(root, 5, since, &|n| n.ends_with(".jsonl"), &mut files);
+    // Always re-read the newest Codex session file because Windows NTFS can cache mtime/size on open files.
+    let newest_file = files
+        .iter()
+        .filter_map(|p| file_sig(p).map(|(m, _)| (m, p.clone())))
+        .max_by_key(|x| x.0)
+        .map(|x| x.1);
     let mut latest: (i64, Vec<Reading>) = (0, Vec::new());
     for file in files {
         let key = format!("codex|{}", file.to_string_lossy());
         seen_keys.insert(key.clone());
         let Some((mtime, size)) = file_sig(&file) else { continue };
-        if let Some(cf) = cache.get(&key) {
-            if cf.mtime == mtime && cf.size == size {
-                cached_to_tally(cf, t);
-                if let Some(max_cap) = cf.codex_limits.iter().map(|x| x.3).max() {
-                    if max_cap >= latest.0 {
-                        latest = (
-                            max_cap,
-                            cf.codex_limits
-                                .iter()
-                                .map(|&(weekly, used, reset, captured)| Reading {
-                                    account: account.into(),
-                                    weekly,
-                                    pool: String::new(),
-                                    used,
-                                    reset,
-                                    captured,
-                                })
-                                .collect(),
-                        );
+        let is_newest = newest_file.as_ref() == Some(&file);
+        if !is_newest {
+            if let Some(cf) = cache.get(&key) {
+                if cf.mtime == mtime && cf.size == size {
+                    cached_to_tally(cf, t);
+                    if let Some(max_cap) = cf.codex_limits.iter().map(|x| x.3).max() {
+                        if max_cap >= latest.0 {
+                            latest = (
+                                max_cap,
+                                cf.codex_limits
+                                    .iter()
+                                    .map(|&(weekly, used, reset, captured)| Reading {
+                                        account: account.into(),
+                                        weekly,
+                                        pool: String::new(),
+                                        used,
+                                        reset,
+                                        captured,
+                                    })
+                                    .collect(),
+                            );
+                        }
                     }
+                    continue;
                 }
-                continue;
             }
         }
         let mut local = Tally::default();
