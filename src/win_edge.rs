@@ -1,0 +1,681 @@
+//! Edge dock / Dynamic Island window proc, single-DIB ease-out morph animation, leave grace, Pomodoro timer, and File Shelf drop target.
+use crate::config::{save_config, EdgePosition};
+use crate::shelf::extract_drop_paths;
+use crate::win_menus::show_edge_context_menu;
+use crate::win_panel::{show_panel_safe, toggle_panel_safe};
+use crate::win_shell::{
+    anim_frame_ms, get_dpi_scale, handle_display_change, handle_session_end,
+    is_foreground_fullscreen, resolve_monitor_work_area, WM_DROPFILES_MSG, WM_MOUSELEAVE_MSG,
+    WM_NCHITTEST_MSG, SPI_SETWORKAREA_ID,
+};
+use crate::{Runtime, RT};
+use std::cell::Cell;
+use std::mem::size_of;
+use std::time::Instant;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, GetClientRect, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
+    IDC_HAND, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WS_EX_LAYERED,
+};
+
+const TIMER_ANIM: usize = 1;
+const TIMER_LEAVE: usize = 2;
+const TIMER_POMO: usize = 3;
+
+const IDLE_PILL_W: f32 = 74.0;
+const IDLE_PILL_W_RINGS: f32 = 90.0;
+const IDLE_PILL_W_TIMER: f32 = 88.0;
+const IDLE_PILL_H: f32 = 28.0;
+const EXPANDED_W: f32 = 360.0;
+const EXPANDED_H: f32 = 94.0;
+
+#[link(name = "user32")]
+extern "system" {
+    fn MessageBeep(u_type: u32) -> i32;
+}
+
+thread_local! {
+    static ANIM_START: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ANIM_FROM: Cell<f32> = const { Cell::new(0.0) };
+    static ANIM_TO: Cell<f32> = const { Cell::new(0.0) };
+    static ANIM_DURATION_MS: Cell<u32> = const { Cell::new(180) };
+}
+
+#[derive(Clone, Copy)]
+pub struct EdgePlacement {
+    pub edge_hwnd: HWND,
+    pub visible: bool,
+    pub is_island: bool,
+    pub x: i32,
+    pub y: i32,
+    /// Backing window pixel width/height (equals max DIB during morph animation, shrinks cleanly at rest).
+    pub px_w: i32,
+    pub px_h: i32,
+    /// Drawn capsule logical width/height inside backing surface.
+    pub pill_lw: f32,
+    pub pill_lh: f32,
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn idle_dims(rt: &Runtime, max_lw: f32) -> (f32, f32) {
+    let w = if rt.state.timer.is_active() {
+        IDLE_PILL_W_TIMER
+    } else if rt.state.config.general.island_indicator == "rings" {
+        IDLE_PILL_W_RINGS
+    } else {
+        IDLE_PILL_W
+    };
+    (w.min(max_lw), IDLE_PILL_H)
+}
+
+pub fn compute_edge_placement(rt: &mut Runtime) -> EdgePlacement {
+    let edge = rt.state.config.general.edge_button;
+    let (target_mon, work) = resolve_monitor_work_area(&rt.state.config.general.island_monitor, None);
+    let hide_for_fs =
+        !rt.state.panel_visible && is_foreground_fullscreen(rt.panel_hwnd, rt.edge_hwnd, target_mon);
+    if edge == EdgePosition::Hidden || hide_for_fs {
+        return EdgePlacement {
+            edge_hwnd: rt.edge_hwnd,
+            visible: false,
+            is_island: false,
+            x: 0,
+            y: 0,
+            px_w: 0,
+            px_h: 0,
+            pill_lw: 0.0,
+            pill_lh: 0.0,
+        };
+    }
+    let scale = get_dpi_scale(rt.edge_hwnd);
+    rt.state.edge_dpi_scale = scale;
+
+    if edge == EdgePosition::Island {
+        let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(IDLE_PILL_W);
+        let (idle_w, idle_h) = idle_dims(rt, max_lw);
+        let exp_w = EXPANDED_W.min(max_lw);
+        let exp_h = EXPANDED_H;
+        let is_notch = rt.state.config.general.island_style == "notch";
+
+        let morph = if rt.state.panel_visible {
+            0.0
+        } else {
+            rt.state.island_morph.clamp(0.0, 1.0)
+        };
+        let pill_lw = idle_w + (exp_w - idle_w) * morph;
+        let pill_lh = idle_h + (exp_h - idle_h) * morph;
+
+        // While animating or expanded, size HWND to max width so the single backing DIB never reallocates.
+        // At pure rest (`morph == 0.0`), shrink HWND to the tight capsule so zero transparent pixels block clicks.
+        let win_lw = if morph > 0.001 { exp_w } else { idle_w };
+        let win_lh = if morph > 0.001 { exp_h } else { idle_h };
+        let px_w = (win_lw * scale).round() as i32;
+        let px_h = (win_lh * scale).round() as i32;
+        let x = (work.left + work.right - px_w) / 2;
+        let y = if is_notch {
+            work.top
+        } else {
+            work.top + (4.0 * scale).round() as i32
+        };
+        return EdgePlacement {
+            edge_hwnd: rt.edge_hwnd,
+            visible: true,
+            is_island: true,
+            x,
+            y,
+            px_w,
+            px_h,
+            pill_lw,
+            pill_lh,
+        };
+    }
+
+    let base_w = rt.state.config.general.edge_width;
+    let logical_w = if rt.state.edge_hovered { base_w + 8.0 } else { base_w };
+    let logical_h = rt.state.config.general.edge_height;
+
+    let px_w = (logical_w * scale).round() as i32;
+    let px_h = (logical_h * scale).round() as i32;
+
+    let x = match edge {
+        EdgePosition::Left => work.left,
+        _ => work.right - px_w,
+    };
+    let usable_h = (work.bottom - work.top - px_h).max(1);
+    let y = work.top
+        + (rt.state.config.general.edge_y_ratio.clamp(0.0, 1.0) * usable_h as f32).round() as i32;
+
+    EdgePlacement {
+        edge_hwnd: rt.edge_hwnd,
+        visible: true,
+        is_island: false,
+        x,
+        y,
+        px_w,
+        px_h,
+        pill_lw: logical_w,
+        pill_lh: logical_h,
+    }
+}
+
+/// Must be called WITHOUT holding `RT` borrow!
+pub fn apply_edge_placement(p: EdgePlacement) {
+    unsafe {
+        if !p.visible {
+            let _ = ShowWindow(p.edge_hwnd, SW_HIDE);
+            return;
+        }
+        let ex = GetWindowLongPtrW(p.edge_hwnd, GWL_EXSTYLE);
+        let layered_bit = WS_EX_LAYERED.0 as isize;
+        if p.is_island {
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                p.edge_hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let border = COLORREF(0xFFFFFFFE); // DWMWA_COLOR_NONE
+            let _ = DwmSetWindowAttribute(
+                p.edge_hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const _ as *const _,
+                size_of::<COLORREF>() as u32,
+            );
+            let switched = (ex & layered_bit) == 0;
+            if switched {
+                let _ = SetWindowRgn(p.edge_hwnd, None, false);
+                SetWindowLongPtrW(p.edge_hwnd, GWL_EXSTYLE, ex | layered_bit);
+                let _ = SetWindowPos(
+                    p.edge_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            // Render layered bitmap BEFORE showing to avoid blank flash.
+            RT.with(|c| {
+                if let Some(rt) = c.borrow_mut().as_mut() {
+                    rt.renderer.render_island_layered(
+                        p.edge_hwnd,
+                        p.x,
+                        p.y,
+                        p.px_w,
+                        p.px_h,
+                        &rt.state,
+                        p.pill_lw,
+                        p.pill_lh,
+                    );
+                }
+            });
+            let _ = SetWindowPos(
+                p.edge_hwnd,
+                HWND_TOPMOST,
+                p.x,
+                p.y,
+                p.px_w,
+                p.px_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        } else {
+            if (ex & layered_bit) != 0 {
+                SetWindowLongPtrW(p.edge_hwnd, GWL_EXSTYLE, ex & !layered_bit);
+                let _ = SetWindowPos(
+                    p.edge_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            let _ = SetWindowRgn(p.edge_hwnd, None, true);
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                p.edge_hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let default_border = COLORREF(0xFFFFFFFF);
+            let _ = DwmSetWindowAttribute(
+                p.edge_hwnd,
+                DWMWA_BORDER_COLOR,
+                &default_border as *const _ as *const _,
+                size_of::<COLORREF>() as u32,
+            );
+            let _ = SetWindowPos(
+                p.edge_hwnd,
+                HWND_TOPMOST,
+                p.x,
+                p.y,
+                p.px_w,
+                p.px_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(p.edge_hwnd, None, false);
+        }
+    }
+}
+
+pub fn position_edge_safe() {
+    let placement = RT.with(|c| c.borrow_mut().as_mut().map(compute_edge_placement));
+    if let Some(p) = placement {
+        apply_edge_placement(p);
+    }
+}
+
+pub fn persist_edge_position_safe(pos: EdgePosition) {
+    let info = RT.with(|c| {
+        let mut guard = c.borrow_mut();
+        let rt = guard.as_mut()?;
+        rt.state.config.general.edge_button = pos;
+        rt.state.island_morph = 0.0;
+        rt.state.edge_hovered = false;
+        let _ = save_config(&rt.state.config_path, &rt.state.config);
+        let ep = compute_edge_placement(rt);
+        Some((ep, rt.state.panel_visible))
+    });
+    if let Some((ep, panel_visible)) = info {
+        apply_edge_placement(ep);
+        if panel_visible {
+            show_panel_safe();
+        }
+    }
+}
+
+fn begin_morph(edge_hwnd: HWND, expand: bool) {
+    let (dur_ms, cur_m, is_island) = RT.with(|c| {
+        let guard = c.borrow();
+        let Some(rt) = guard.as_ref() else {
+            return (0, 0.0, false);
+        };
+        (
+            rt.state.config.general.island_anim_ms,
+            rt.state.island_morph,
+            rt.state.config.general.edge_button == EdgePosition::Island,
+        )
+    });
+    if !is_island {
+        position_edge_safe();
+        return;
+    }
+    let target = if expand { 1.0 } else { 0.0 };
+    if dur_ms == 0 || (cur_m - target).abs() < 0.01 {
+        unsafe {
+            let _ = KillTimer(edge_hwnd, TIMER_ANIM);
+        }
+        RT.with(|c| {
+            if let Some(rt) = c.borrow_mut().as_mut() {
+                rt.state.island_morph = target;
+                rt.state.island_target_expanded = expand;
+            }
+        });
+        position_edge_safe();
+        return;
+    }
+    ANIM_START.with(|s| s.set(Some(Instant::now())));
+    ANIM_FROM.with(|f| f.set(cur_m));
+    ANIM_TO.with(|t| t.set(target));
+    ANIM_DURATION_MS.with(|d| d.set(dur_ms));
+    RT.with(|c| {
+        if let Some(rt) = c.borrow_mut().as_mut() {
+            rt.state.island_target_expanded = expand;
+        }
+    });
+    unsafe {
+        let _ = SetTimer(edge_hwnd, TIMER_ANIM, anim_frame_ms(), None);
+    }
+}
+
+pub fn start_pomo_timer_safe(secs: u64, label: String) {
+    let edge_hwnd = RT.with(|c| {
+        let mut guard = c.borrow_mut();
+        let rt = guard.as_mut()?;
+        rt.state.timer.start(secs, label);
+        Some(rt.edge_hwnd)
+    });
+    if let Some(hwnd) = edge_hwnd {
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_POMO, 1000, None);
+        }
+        position_edge_safe();
+    }
+}
+
+pub fn toggle_pomo_timer_safe() {
+    let res = RT.with(|c| {
+        let mut guard = c.borrow_mut();
+        let rt = guard.as_mut()?;
+        let running = rt.state.timer.toggle_pause();
+        Some((rt.edge_hwnd, running))
+    });
+    if let Some((hwnd, running)) = res {
+        unsafe {
+            if running {
+                let _ = SetTimer(hwnd, TIMER_POMO, 1000, None);
+            } else {
+                let _ = KillTimer(hwnd, TIMER_POMO);
+            }
+        }
+        position_edge_safe();
+    }
+}
+
+pub fn stop_pomo_timer_safe() {
+    let edge_hwnd = RT.with(|c| {
+        let mut guard = c.borrow_mut();
+        let rt = guard.as_mut()?;
+        rt.state.timer.stop();
+        Some(rt.edge_hwnd)
+    });
+    if let Some(hwnd) = edge_hwnd {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_POMO);
+        }
+        position_edge_safe();
+    }
+}
+
+pub unsafe extern "system" fn edge_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_ANIM => {
+                    let done = {
+                        let start = ANIM_START.with(|s| s.get());
+                        let from = ANIM_FROM.with(|f| f.get());
+                        let to = ANIM_TO.with(|t| t.get());
+                        let dur = ANIM_DURATION_MS.with(|d| d.get()).max(1) as f32;
+                        let elapsed = start
+                            .map(|s| s.elapsed().as_secs_f32() * 1000.0)
+                            .unwrap_or(dur);
+                        let raw_t = (elapsed / dur).clamp(0.0, 1.0);
+                        let eased = ease_out_cubic(raw_t);
+                        let val = from + (to - from) * eased;
+                        RT.with(|c| {
+                            if let Some(rt) = c.borrow_mut().as_mut() {
+                                rt.state.island_morph = if raw_t >= 1.0 { to } else { val };
+                            }
+                        });
+                        raw_t >= 1.0
+                    };
+                    if done {
+                        let _ = KillTimer(hwnd, TIMER_ANIM);
+                        ANIM_START.with(|s| s.set(None));
+                    }
+                    position_edge_safe();
+                }
+                TIMER_LEAVE => {
+                    let _ = KillTimer(hwnd, TIMER_LEAVE);
+                    let retract = RT.with(|c| {
+                        let mut guard = c.borrow_mut();
+                        let Some(rt) = guard.as_mut() else { return false };
+                        if rt.state.island_leave_pending && !rt.state.menu_open {
+                            rt.state.island_leave_pending = false;
+                            rt.state.edge_hovered = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if retract {
+                        begin_morph(hwnd, false);
+                    }
+                }
+                TIMER_POMO => {
+                    let (finished, panel_vis, panel_hwnd) = RT.with(|c| {
+                        let mut guard = c.borrow_mut();
+                        let Some(rt) = guard.as_mut() else {
+                            return (true, false, HWND::default());
+                        };
+                        let done = rt.state.timer.check_done();
+                        (done, rt.state.panel_visible, rt.panel_hwnd)
+                    });
+                    if finished {
+                        let _ = KillTimer(hwnd, TIMER_POMO);
+                        let _ = MessageBeep(0x40);
+                    }
+                    position_edge_safe();
+                    if panel_vis {
+                        let _ = InvalidateRect(panel_hwnd, None, false);
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES_MSG => {
+            let paths = extract_drop_paths(wparam.0);
+            if !paths.is_empty() {
+                let changed = RT.with(|c| {
+                    let mut guard = c.borrow_mut();
+                    let Some(rt) = guard.as_mut() else { return false };
+                    let added = rt.state.shelf.add_paths(paths);
+                    if added {
+                        if let Some(dir) = rt.state.config_path.parent() {
+                            rt.state.shelf.save(dir);
+                        }
+                        rt.state.rebuild_pages();
+                        rt.state.rebuild_displayed();
+                    }
+                    added
+                });
+                if changed {
+                    position_edge_safe();
+                    let p_hwnd = RT.with(|c| c.borrow().as_ref().map(|r| (r.panel_hwnd, r.state.panel_visible)));
+                    if let Some((ph, true)) = p_hwnd {
+                        let _ = InvalidateRect(ph, None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NCHITTEST_MSG => {
+            let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+            hit
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            RT.with(|c| {
+                if let Some(rt) = c.borrow_mut().as_mut() {
+                    if rt.state.config.general.edge_button != EdgePosition::Island {
+                        rt.renderer.render_edge_button(hdc, w, h, &rt.state);
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let usable_h = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                (mi.rcWork.bottom - mi.rcWork.top) as f32
+            } else {
+                0.0
+            };
+
+            let (drag_p, start_expand) = RT.with(|c| {
+                let mut guard = c.borrow_mut();
+                let Some(rt) = guard.as_mut() else {
+                    return (None, false);
+                };
+                if rt.state.edge_dragging && rt.state.config.general.edge_button != EdgePosition::Island {
+                    let dy = pt.y - rt.state.edge_drag_start_y;
+                    if dy.abs() > 5 {
+                        rt.state.edge_drag_moved = true;
+                    }
+                    if rt.state.edge_drag_moved && usable_h > 100.0 {
+                        rt.state.config.general.edge_y_ratio =
+                            (rt.state.edge_drag_orig_ratio + (dy as f32) / usable_h)
+                                .clamp(0.0, 1.0);
+                        return (Some(compute_edge_placement(rt)), false);
+                    }
+                } else {
+                    if rt.state.island_leave_pending {
+                        rt.state.island_leave_pending = false;
+                        let _ = KillTimer(hwnd, TIMER_LEAVE);
+                    }
+                    if !rt.state.edge_hovered && !rt.state.panel_visible {
+                        rt.state.edge_hovered = true;
+                        if rt.state.config.general.edge_button == EdgePosition::Island {
+                            return (None, true);
+                        }
+                        return (Some(compute_edge_placement(rt)), false);
+                    }
+                }
+                (None, false)
+            });
+
+            if let Some(p) = drag_p {
+                apply_edge_placement(p);
+            } else if start_expand {
+                begin_morph(hwnd, true);
+            }
+            if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                SetCursor(cur);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            let (leave_ms, is_island, should_hide_edge) = RT.with(|c| {
+                let mut guard = c.borrow_mut();
+                let Some(rt) = guard.as_mut() else {
+                    return (0, false, false);
+                };
+                if rt.state.edge_dragging || rt.state.menu_open || !rt.state.edge_hovered {
+                    return (0, false, false);
+                }
+                if rt.state.config.general.edge_button == EdgePosition::Island {
+                    let delay = rt.state.config.general.hover_leave_ms;
+                    if delay > 0 {
+                        rt.state.island_leave_pending = true;
+                        return (delay, true, false);
+                    }
+                    rt.state.edge_hovered = false;
+                    return (0, true, false);
+                }
+                rt.state.edge_hovered = false;
+                (0, false, true)
+            });
+            if is_island {
+                if leave_ms > 0 {
+                    let _ = SetTimer(hwnd, TIMER_LEAVE, leave_ms, None);
+                } else {
+                    begin_morph(hwnd, false);
+                }
+            } else if should_hide_edge {
+                position_edge_safe();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            RT.with(|c| {
+                if let Some(rt) = c.borrow_mut().as_mut() {
+                    if rt.state.config.general.edge_button != EdgePosition::Island {
+                        rt.state.edge_dragging = true;
+                        rt.state.edge_drag_moved = false;
+                        rt.state.edge_drag_start_y = pt.y;
+                        rt.state.edge_drag_orig_ratio = rt.state.config.general.edge_y_ratio;
+                    } else {
+                        rt.state.edge_dragging = false;
+                        rt.state.edge_drag_moved = false;
+                    }
+                }
+            });
+            let _ = SetCapture(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            let should_toggle = RT.with(|c| {
+                let mut guard = c.borrow_mut();
+                let rt = guard.as_mut()?;
+                if rt.state.config.general.edge_button == EdgePosition::Island {
+                    rt.state.island_morph = 0.0;
+                    rt.state.island_leave_pending = false;
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
+                    let _ = KillTimer(hwnd, TIMER_LEAVE);
+                    return Some(true);
+                }
+                let was_dragging = rt.state.edge_dragging;
+                let moved = rt.state.edge_drag_moved;
+                rt.state.edge_dragging = false;
+                rt.state.edge_drag_moved = false;
+                if was_dragging && moved {
+                    let _ = save_config(&rt.state.config_path, &rt.state.config);
+                    return Some(false);
+                }
+                Some(was_dragging)
+            });
+            if should_toggle == Some(true) {
+                toggle_panel_safe();
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            show_edge_context_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            handle_display_change();
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETWORKAREA_ID {
+                handle_display_change();
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                handle_session_end(hwnd);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

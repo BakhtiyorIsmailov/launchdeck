@@ -19,10 +19,9 @@ pub struct WindowUsage {
 #[derive(Clone, Debug, Default)]
 pub struct AccountUsage {
     pub label: String,
-    #[allow(dead_code)]
     pub provider: String,
-    #[allow(dead_code)]
-    pub mode: String,
+    pub short_label: String,
+    pub match_items: Vec<String>,
     pub five_hour: WindowUsage,
     pub weekly: WindowUsage,
     pub daily_tokens: f64,
@@ -69,8 +68,8 @@ pub struct UsageDisplay {
 }
 
 impl WindowUsage {
-    fn quota_text(&self, left: f64) -> String {
-        let wait = time_until(self.reset_at);
+    fn quota_text(&self, left: f64, now: i64) -> String {
+        let wait = time_until_at(self.reset_at, now);
         let mark = if self.stale { "~" } else { "" };
         if !self.pools.is_empty() {
             let pools: Vec<String> = self.pools.iter().map(|(p, l)| format!("{p} {mark}{}", fmt_pct(*l))).collect();
@@ -86,11 +85,11 @@ impl WindowUsage {
     }
 
     /// One gauge bar: `% left` for real quotas, otherwise tokens and fleet share.
-    pub fn to_bar(&self, warning_pct: f64, critical_pct: f64, token_basis: &str) -> UsageDisplay {
+    pub fn to_bar(&self, warning_pct: f64, critical_pct: f64, token_basis: &str, now: i64) -> UsageDisplay {
         if let (true, Some(left)) = (self.is_quota, self.pct_left) {
             let used = self.pct_used.unwrap_or(100.0 - left);
             return UsageDisplay {
-                text: self.quota_text(left),
+                text: self.quota_text(left, now),
                 bar_frac: (left / 100.0).clamp(0.0, 1.0) as f32,
                 bar_kind: if used >= critical_pct {
                     BarKind::Critical
@@ -236,9 +235,15 @@ pub const fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 const _: () = assert!(matches!(civil_from_days(20807), (2026, 12, 20)));
 
-/// Time left until an epoch-second timestamp; `None` if past or unknown.
-pub fn time_until_short(at: i64) -> Option<String> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Time left until an epoch-second timestamp relative to `now`; `None` if past or unknown.
+pub fn time_until_short_at(at: i64, now: i64) -> Option<String> {
     let mins = (at - now) / 60;
     if at <= now {
         None
@@ -253,8 +258,7 @@ pub fn time_until_short(at: i64) -> Option<String> {
     }
 }
 
-fn time_until(at: i64) -> Option<String> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+fn time_until_at(at: i64, now: i64) -> Option<String> {
     let mins = (at - now) / 60;
     if at <= now {
         None
@@ -298,7 +302,15 @@ pub fn fmt_tokens(n: f64) -> String {
     }
 }
 
-/// Matches a LaunchDeck card name on the Tools page to a monitored account label.
+/// Strips split-pool card suffixes (` · Gemini`, ` · Claude/GPT`) to get the base account label.
+pub fn base_account_label(label: &str) -> &str {
+    let t = label.trim();
+    t.strip_suffix(" · Gemini")
+        .or_else(|| t.strip_suffix(" · Claude/GPT"))
+        .unwrap_or(t)
+}
+
+/// Matches a LaunchDeck card name on the Tools page to a monitored account label (preferring Gemini when split).
 pub fn match_account_for_item<'a>(
     snap: &'a UsageSnapshot,
     item_name: &str,
@@ -307,10 +319,19 @@ pub fn match_account_for_item<'a>(
         return None;
     }
     let name = item_name.trim().to_ascii_lowercase();
+    if let Some(explicit) = snap.accounts.iter().find(|a| {
+        a.match_items
+            .iter()
+            .any(|m| m.trim().eq_ignore_ascii_case(&name))
+    }) {
+        return Some(explicit);
+    }
     let target_labels: &[&str] = match name.as_str() {
         "claude code" | "claude" => &["claude code"],
         "codex cli" | "chatgpt" | "chatgpt codex" => &["chatgpt codex"],
-        "antigravity" | "antigravity cli" | "antigravity ide" => &["antigravity"],
+        "antigravity" | "antigravity cli" | "antigravity ide" | "antigravity 1" => {
+            &["antigravity 1", "antigravity"]
+        }
         "opencode" | "opencode desktop" => &["opencode"],
         "deepai code" => &["deepai code"],
         "lm studio" | "lm studio cli" => &["lm studio"],
@@ -319,21 +340,49 @@ pub fn match_account_for_item<'a>(
     };
     snap.accounts
         .iter()
-        .find(|a| target_labels.contains(&a.label.trim().to_ascii_lowercase().as_str()))
+        .find(|a| {
+            let base = base_account_label(&a.label).to_ascii_lowercase();
+            target_labels.contains(&base.as_str())
+        })
 }
 
 /// Ordered LaunchDeck tile names (Desktop app first, CLI second) for a monitored account label.
 pub fn preferred_item_names(account_label: &str) -> &'static [&'static str] {
-    match account_label.trim().to_ascii_lowercase().as_str() {
+    match base_account_label(account_label).to_ascii_lowercase().as_str() {
         "claude code" => &["Claude", "Claude Code"],
         "chatgpt codex" => &["ChatGPT", "Codex CLI"],
-        "antigravity" => &["Antigravity", "Antigravity CLI"],
+        "antigravity 1" | "antigravity" => &["Antigravity", "Antigravity CLI"],
         "opencode" => &["OpenCode Desktop", "OpenCode"],
         "deepai code" => &["DeepAI Code"],
         "lm studio" => &["LM Studio", "LM Studio CLI"],
         "gemini cli" => &["Gemini CLI"],
         _ => &[],
     }
+}
+
+/// Picks the configured account with the highest active `min(5H, 7D)` `% left` (pure-Gemini for Antigravity).
+pub fn best_headroom_hint(snap: &UsageSnapshot) -> Option<String> {
+    if !snap.online {
+        return None;
+    }
+    let mut best: Option<(&str, f64)> = None;
+    for acc in &snap.accounts {
+        let min_left = if let Some((g_left, _)) = acc.pool_split() {
+            Some(g_left)
+        } else {
+            [&acc.five_hour, &acc.weekly]
+                .iter()
+                .filter(|w| w.is_quota)
+                .filter_map(|w| w.pct_left)
+                .reduce(f64::min)
+        };
+        if let Some(left) = min_left {
+            if best.is_none_or(|(_, b)| left > b) {
+                best = Some((base_account_label(&acc.label), left));
+            }
+        }
+    }
+    best.map(|(lbl, left)| format!("Best headroom: {lbl} ({} left)", fmt_pct(left)))
 }
 
 pub fn fleet_banner_text(snap: &UsageSnapshot) -> String {
@@ -350,28 +399,35 @@ pub fn fleet_banner_text(snap: &UsageSnapshot) -> String {
     } else if snap.warning_count > 0 {
         parts.push(format!("{} warning", snap.warning_count));
     }
-    for (needles, short) in [
-        (&["chatgpt codex"][..], "Codex"),
-        (&["antigravity 1", "antigravity"][..], "AG1"),
-        (&["claude code"][..], "Claude"),
-    ] {
-        if let Some(acc) = snap
-            .accounts
-            .iter()
-            .find(|a| needles.iter().any(|n| a.label.eq_ignore_ascii_case(n)))
-        {
-            if acc.five_hour.is_quota {
-                if let Some(left) = acc.five_hour.pct_left {
-                    parts.push(format!("{short} {} left", fmt_pct(left)));
-                }
+    for acc in &snap.accounts {
+        let short = if !acc.short_label.trim().is_empty() {
+            acc.short_label.trim().to_string()
+        } else {
+            match base_account_label(&acc.label).to_ascii_lowercase().as_str() {
+                "chatgpt codex" => "Codex".to_string(),
+                "claude code" => "Claude".to_string(),
+                "antigravity 1" | "antigravity" => "AG1".to_string(),
+                _ => continue,
             }
+        };
+        let left = if let Some((g_left, _)) = acc.pool_split() {
+            Some(g_left)
+        } else if acc.five_hour.is_quota && acc.five_hour.pct_left.is_some() {
+            acc.five_hour.pct_left
+        } else if acc.weekly.is_quota {
+            acc.weekly.pct_left
+        } else {
+            None
+        };
+        if let Some(l) = left {
+            parts.push(format!("{short} {}", fmt_pct(l)));
         }
     }
-    parts.join("  ·  ")
+    parts.join(" · ")
 }
 
 /// Compact pill tuple for the Dynamic Island: `(short_label, window_tag, value_text, bar_frac, kind)`.
-/// Emits Claude, Codex, and Antigravity status indicators for the Dynamic Island.
+/// Uses configured `short_label` when present; otherwise falls back to standard provider slots.
 pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String, f32, BarKind)>, BarKind) {
     fn pick_window(acc: &AccountUsage) -> Option<(&WindowUsage, &'static str)> {
         if acc.five_hour.is_quota && acc.five_hour.pct_left.is_some() {
@@ -385,22 +441,33 @@ pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String,
     let mut pills = Vec::new();
     let mut worst = BarKind::Share;
 
-    let slots: [(&[&str], &str); 3] = [
-        (&["claude code"], "CL"),
-        (&["chatgpt codex"], "CX"),
-        (&["antigravity"], "AG"),
-    ];
-
-    for (needles, short) in slots {
-        let Some(acc) = snap
-            .accounts
-            .iter()
-            .find(|a| needles.iter().any(|n| a.label.eq_ignore_ascii_case(n)))
-        else {
-            continue;
+    // Collect accounts with either an explicit `short_label` or a recognized default slot.
+    let mut entries: Vec<(usize, String, &AccountUsage)> = Vec::new();
+    for acc in &snap.accounts {
+        let base = base_account_label(&acc.label).to_ascii_lowercase();
+        let (rank, short) = if !acc.short_label.trim().is_empty() {
+            let s = acc.short_label.trim().to_ascii_uppercase();
+            let r = match s.as_str() {
+                "CL" => 0,
+                "CX" => 1,
+                _ if s.starts_with('A') => 2,
+                _ => 3,
+            };
+            (r, s)
+        } else {
+            match base.as_str() {
+                "claude code" => (0, "CL".to_string()),
+                "chatgpt codex" => (1, "CX".to_string()),
+                "antigravity 1" | "antigravity" => (2, "A1".to_string()),
+                _ => continue,
+            }
         };
+        entries.push((rank, short, acc));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_rank, short, acc) in entries {
         if let Some((g_left, c_left)) = acc.pool_split() {
-            // Multi-pool (Gemini + Claude/GPT): always split across BOTH 5H and 7D.
             let g_clamped = g_left.clamp(0.0, 100.0);
             let c_clamped = c_left.clamp(0.0, 100.0);
             let g_used = 100.0 - g_clamped;
@@ -420,7 +487,7 @@ pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String,
                 fmt_pct(g_clamped).trim_end_matches('%'),
                 fmt_pct(c_clamped).trim_end_matches('%')
             );
-            pills.push((short.to_string(), "GC", val_text, (g_clamped / 100.0) as f32, kind));
+            pills.push((short, "GC", val_text, (g_clamped / 100.0) as f32, kind));
             continue;
         }
         if let Some((w, tag)) = pick_window(acc) {
@@ -436,12 +503,11 @@ pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String,
                 if kind > worst {
                     worst = kind;
                 }
-                pills.push((short.to_string(), tag, fmt_pct(left), (left / 100.0).clamp(0.0, 1.0) as f32, kind));
+                pills.push((short, tag, fmt_pct(left), (left / 100.0).clamp(0.0, 1.0) as f32, kind));
                 continue;
             }
         }
-        // Account is present but has no quota reading yet — show honestly as "—" without inventing a %.
-        pills.push((short.to_string(), "", "—".to_string(), 0.0, BarKind::Share));
+        pills.push((short, "", "—".to_string(), 0.0, BarKind::Share));
     }
     (pills, worst)
 }

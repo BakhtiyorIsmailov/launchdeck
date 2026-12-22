@@ -5,8 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_CommonPrograms, FOLDERID_Programs, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    FOLDERID_CommonPrograms, FOLDERID_Programs, IEnumIDList, IShellFolder, SHBindToObject,
+    SHGetKnownFolderPath, SHParseDisplayName, KF_FLAG_DEFAULT, SHCONTF_NONFOLDERS, SHGDN_FORPARSING,
+    SHGDN_NORMAL,
 };
+use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET_CSTR, STRRET_OFFSET, STRRET_WSTR};
 
 const SKIP_KEYWORDS: &[&str] = &[
     "uninstall",
@@ -138,7 +141,96 @@ fn walk_shortcuts(dir: &Path, root: &Path, depth: usize, out: &mut Vec<(String, 
     }
 }
 
-pub fn scan_all_apps() -> Vec<ItemConfig> {
+fn strret_to_string(sr: &windows::Win32::UI::Shell::Common::STRRET, pidl: *const ITEMIDLIST) -> Option<String> {
+    unsafe {
+        match sr.uType {
+            x if x == STRRET_WSTR.0 as u32 => {
+                let ptr = sr.Anonymous.pOleStr;
+                if ptr.is_null() {
+                    return None;
+                }
+                let s = ptr.to_string().ok();
+                CoTaskMemFree(Some(ptr.0 as *const _));
+                s
+            }
+            x if x == STRRET_CSTR.0 as u32 => {
+                let bytes = &sr.Anonymous.cStr;
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+            }
+            x if x == STRRET_OFFSET.0 as u32 && !pidl.is_null() => {
+                let base = pidl as *const u8;
+                let cptr = base.add(sr.Anonymous.uOffset as usize) as *const std::ffi::c_char;
+                Some(std::ffi::CStr::from_ptr(cptr).to_string_lossy().into_owned())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn scan_uwp_apps(out: &mut Vec<ItemConfig>) {
+    unsafe {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(windows::core::w!("shell:AppsFolder"), None, &mut pidl, 0, None).is_err()
+            || pidl.is_null()
+        {
+            return;
+        }
+        let res: windows::core::Result<IShellFolder> = SHBindToObject(None, pidl, None);
+        CoTaskMemFree(Some(pidl as *const _));
+        let Ok(folder) = res else { return };
+        let mut enum_ptr: Option<IEnumIDList> = None;
+        if folder.EnumObjects(None, SHCONTF_NONFOLDERS.0 as u32, &mut enum_ptr).is_err() {
+            return;
+        }
+        let Some(en) = enum_ptr else { return };
+        let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+        let mut fetched = 0u32;
+        while en.Next(std::slice::from_mut(&mut child), Some(&mut fetched)).is_ok() && fetched == 1 && !child.is_null() {
+            let mut sr_name = windows::Win32::UI::Shell::Common::STRRET::default();
+            let name = folder
+                .GetDisplayNameOf(child, SHGDN_NORMAL, &mut sr_name)
+                .ok()
+                .and_then(|_| strret_to_string(&sr_name, child));
+            let mut sr_target = windows::Win32::UI::Shell::Common::STRRET::default();
+            let target = folder
+                .GetDisplayNameOf(child, SHGDN_FORPARSING, &mut sr_target)
+                .ok()
+                .and_then(|_| strret_to_string(&sr_target, child));
+            CoTaskMemFree(Some(child as *const _));
+            child = std::ptr::null_mut();
+            if let (Some(name), Some(target)) = (name, target) {
+                let name = name.trim().to_string();
+                let target = target.trim().to_string();
+                // Only add true Package!App UWP entries (Start Menu already covers .lnk desktop apps).
+                if name.is_empty() || !target.contains('!') {
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                if SKIP_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+                    continue;
+                }
+                let badge = make_badge(&name);
+                let section = section_letter(&name);
+                out.push(ItemConfig {
+                    name,
+                    subtitle: "Windows App".to_string(),
+                    kind: ItemKind::Uwp,
+                    target: format!("shell:AppsFolder\\{target}"),
+                    args: String::new(),
+                    workdir: String::new(),
+                    section,
+                    badge,
+                    accent: String::new(),
+                    pinned: false,
+                    badge_only: false,
+                });
+            }
+        }
+    }
+}
+
+pub fn scan_all_apps(include_uwp: bool) -> Vec<ItemConfig> {
     let roots = collect_start_menu_roots();
     let mut raw = Vec::new();
     for root in &roots {
@@ -149,7 +241,7 @@ pub fn scan_all_apps() -> Vec<ItemConfig> {
     let mut seen = HashSet::new();
     let mut items = Vec::with_capacity(raw.len());
     for (name, folder, path) in raw {
-        let key = name.to_ascii_lowercase();
+        let key = format!("{}|{}", name.to_ascii_lowercase(), folder.to_ascii_lowercase());
         if !seen.insert(key) {
             continue;
         }
@@ -178,6 +270,17 @@ pub fn scan_all_apps() -> Vec<ItemConfig> {
             pinned: false,
             badge_only: false,
         });
+    }
+    if include_uwp {
+        let mut uwp = Vec::new();
+        scan_uwp_apps(&mut uwp);
+        for it in uwp {
+            let key = format!("{}|uwp", it.name.to_ascii_lowercase());
+            if seen.insert(key) {
+                items.push(it);
+            }
+        }
+        items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     }
     items
 }

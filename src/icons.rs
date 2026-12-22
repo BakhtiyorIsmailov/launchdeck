@@ -1,8 +1,6 @@
-use crate::config::{expand_env, ItemConfig, ItemKind};
-use std::collections::HashMap;
-use std::ffi::OsStr;
+use crate::config::{expand_env, wide_null, ItemConfig, ItemKind};
+use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -13,38 +11,51 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
+    SHIL_EXTRALARGE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetIconInfo, HICON, ICONINFO,
 };
 
 const MAX_CACHED_ICONS: usize = 160;
+const EVICT_BATCH: usize = 24;
 
 #[derive(Default)]
 pub struct IconCache {
     entries: HashMap<String, Option<ID2D1Bitmap>>,
+    order: VecDeque<String>,
+    last_hi_dpi: bool,
 }
 
 impl IconCache {
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.order.clear();
     }
 
     pub fn get_or_load(
         &mut self,
         rt: &ID2D1RenderTarget,
         item: &ItemConfig,
+        scale: f32,
     ) -> Option<ID2D1Bitmap> {
         if item.badge_only {
             return None;
         }
-        // Skip expensive icon probing for URL/System builtins/UWP that use crisp badges.
         if !matches!(item.kind, ItemKind::App | ItemKind::Cli) {
             return None;
+        }
+        let hi_dpi = scale >= 1.25;
+        if hi_dpi != self.last_hi_dpi {
+            self.clear();
+            self.last_hi_dpi = hi_dpi;
         }
         let target = expand_env(item.target.trim());
         if target.is_empty() {
@@ -53,27 +64,67 @@ impl IconCache {
         if item.kind == ItemKind::Cli && !Path::new(&target).exists() {
             return None;
         }
-        if let Some(existing) = self.entries.get(&target) {
-            return existing.clone();
+        if let Some(existing) = self.entries.get(&target).cloned() {
+            // Move accessed key to back (simple LRU).
+            if let Some(pos) = self.order.iter().position(|k| k == &target) {
+                if pos + 1 != self.order.len() {
+                    if let Some(k) = self.order.remove(pos) {
+                        self.order.push_back(k);
+                    }
+                }
+            }
+            return existing;
         }
         if self.entries.len() >= MAX_CACHED_ICONS {
-            self.entries.clear();
+            for _ in 0..EVICT_BATCH {
+                if let Some(old) = self.order.pop_front() {
+                    self.entries.remove(&old);
+                } else {
+                    break;
+                }
+            }
         }
         let loaded = if Path::new(&target).exists() {
-            load_shell_icon_bitmap(rt, &target)
+            load_shell_icon_bitmap(rt, &target, hi_dpi)
         } else {
             None
         };
+        self.order.push_back(target.clone());
         self.entries.insert(target, loaded.clone());
         loaded
     }
 }
 
-fn load_shell_icon_bitmap(rt: &ID2D1RenderTarget, path: &str) -> Option<ID2D1Bitmap> {
-    let wide: Vec<u16> = OsStr::new(path)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+fn load_shell_icon_bitmap(rt: &ID2D1RenderTarget, path: &str, hi_dpi: bool) -> Option<ID2D1Bitmap> {
+    let wide = wide_null(path);
+    if hi_dpi {
+        // Fetch crisp 48x48 shell icon via SHIL_EXTRALARGE when running at >= 125% DPI.
+        let mut sfi = SHFILEINFOW::default();
+        let res = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut sfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX,
+            )
+        };
+        if res != 0 {
+            if let Ok(ilist) = unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) } {
+                if let Ok(hicon) = unsafe { ilist.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0) } {
+                    if !hicon.is_invalid() {
+                        let bitmap = hicon_to_d2d_bitmap(rt, hicon);
+                        unsafe {
+                            let _ = DestroyIcon(hicon);
+                        }
+                        if bitmap.is_some() {
+                            return bitmap;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut sfi = SHFILEINFOW::default();
     let res = unsafe {
         SHGetFileInfoW(
@@ -105,8 +156,20 @@ fn hicon_to_d2d_bitmap(rt: &ID2D1RenderTarget, hicon: HICON) -> Option<ID2D1Bitm
         if ii.hbmColor.is_invalid() {
             return None;
         }
-        let w = 32usize;
-        let h = 32usize;
+        // Query actual icon bitmap dimensions instead of assuming 32x32.
+        let mut bm = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                ii.hbmColor,
+                size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            )
+        };
+        let (w, h) = if got > 0 && bm.bmWidth > 0 && bm.bmHeight > 0 && bm.bmWidth <= 256 && bm.bmHeight <= 256 {
+            (bm.bmWidth as usize, bm.bmHeight as usize)
+        } else {
+            (32usize, 32usize)
+        };
         let hdc = unsafe { CreateCompatibleDC(None) };
         if hdc.is_invalid() {
             return None;
@@ -242,7 +305,6 @@ pub fn create_app_hicon() -> Option<HICON> {
             };
             let dist = (dx * dx + dy * dy).sqrt();
             if dist <= 7.0 {
-                // Dark slate rounded square background
                 let edge_highlight = dist > 5.8;
                 if edge_highlight {
                     set_px(&mut bgra, x, y, 76, 130, 214, 255);
@@ -256,7 +318,6 @@ pub fn create_app_hicon() -> Option<HICON> {
         }
     }
 
-    // Draw crisp 2x2 rounded grid tiles inside the badge.
     let tiles = [
         (7usize, 7usize, (226u8, 232u8, 244u8)),   // top-left
         (17usize, 7usize, (124u8, 92u8, 255u8)),   // top-right (accent)

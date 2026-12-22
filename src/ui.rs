@@ -1,6 +1,10 @@
 use crate::catalog::scan_all_apps;
+use crate::clipboard::ClipboardState;
+use crate::commands::{eval_math, format_math, list_processes, parse_duration_secs};
 use crate::config::{item_exists, Config, EdgePosition, ItemConfig, ItemKind};
-use crate::usage::{fleet_banner_text, UsageSnapshot};
+use crate::shelf::ShelfState;
+use crate::timer::FocusTimer;
+use crate::usage::{best_headroom_hint, fleet_banner_text, fmt_age, UsageSnapshot};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -15,7 +19,7 @@ pub const CARD_GAP: f32 = 10.0;
 pub const SECTION_H: f32 = 28.0;
 pub const NAV_ITEM_H: f32 = 38.0;
 pub const NAV_GAP: f32 = 4.0;
-pub const NAV_TOP: f32 = 14.0;
+pub const NAV_TOP: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RectF {
@@ -108,6 +112,7 @@ pub struct PanelLayout {
     pub config_btn: RectF,
     pub reload_btn: RectF,
     pub close_btn: RectF,
+    pub sidebar_rect: RectF,
     pub content_rect: RectF,
     pub nav_items: Vec<NavLayout>,
     pub page_banner: Option<(String, RectF)>,
@@ -118,6 +123,8 @@ pub struct PanelLayout {
     pub footer_btns: [(FooterButton, RectF); 4],
     pub total_content_h: f32,
     pub max_scroll: f32,
+    pub sidebar_total_h: f32,
+    pub sidebar_max_scroll: f32,
 }
 
 pub struct AppState {
@@ -134,6 +141,7 @@ pub struct AppState {
     pub displayed_items: Vec<ItemConfig>,
     pub displayed_missing: Vec<bool>,
     pub scroll_y: f32,
+    pub sidebar_scroll_y: f32,
     pub hover: HitTarget,
     pub selected_card: Option<usize>,
     pub pressed: HitTarget,
@@ -149,15 +157,44 @@ pub struct AppState {
     pub dpi_scale: f32,
     pub edge_dpi_scale: f32,
     pub autostart_enabled: bool,
+    pub shelf: ShelfState,
+    pub clipboard: ClipboardState,
+    pub timer: FocusTimer,
+    /// `0.0` = compact idle pill, `1.0` = expanded hover card (animated via transient timer).
+    pub island_morph: f32,
+    pub island_target_expanded: bool,
+    pub island_leave_pending: bool,
+    pub last_panel_dims: (f32, f32),
+}
+
+fn action_item(name: String, subtitle: String, target: String, badge: &str, accent: &str, pinned: bool) -> ItemConfig {
+    ItemConfig {
+        name,
+        subtitle,
+        kind: ItemKind::System,
+        target,
+        args: String::new(),
+        workdir: String::new(),
+        section: String::new(),
+        badge: badge.to_string(),
+        accent: accent.to_string(),
+        pinned,
+        badge_only: true,
+    }
 }
 
 impl AppState {
     pub fn new(config_path: PathBuf, config: Config, status_error: Option<String>) -> Self {
         let all_apps = if config.general.scan_start_menu {
-            scan_all_apps()
+            scan_all_apps(config.general.scan_uwp_apps)
         } else {
             Vec::new()
         };
+        let shelf = config_path
+            .parent()
+            .map(ShelfState::load)
+            .unwrap_or_default();
+        let dims = (config.general.panel_width, config.general.panel_height);
         let mut s = Self {
             config_path,
             config,
@@ -167,11 +204,12 @@ impl AppState {
             usage_loading: false,
             all_apps,
             pages: Vec::new(),
-            active_page: 1, // Land on Tools by default when configured!
+            active_page: 1,
             search_query: String::new(),
             displayed_items: Vec::new(),
             displayed_missing: Vec::new(),
             scroll_y: 0.0,
+            sidebar_scroll_y: 0.0,
             hover: HitTarget::None,
             selected_card: None,
             pressed: HitTarget::None,
@@ -187,6 +225,13 @@ impl AppState {
             dpi_scale: 1.0,
             edge_dpi_scale: 1.0,
             autostart_enabled: false,
+            shelf,
+            clipboard: ClipboardState::default(),
+            timer: FocusTimer::default(),
+            island_morph: 0.0,
+            island_target_expanded: false,
+            island_leave_pending: false,
+            last_panel_dims: dims,
         };
         s.rebuild_pages();
         if s.active_page >= s.pages.len() {
@@ -202,7 +247,7 @@ impl AppState {
         self.status_error = err;
         if rescan {
             self.all_apps = if self.config.general.scan_start_menu {
-                scan_all_apps()
+                scan_all_apps(self.config.general.scan_uwp_apps)
             } else {
                 Vec::new()
             };
@@ -228,11 +273,14 @@ impl AppState {
         let mut pinned_items = Vec::new();
         for p in &self.config.pages {
             for item in &p.items {
-                if item.pinned {
-                    if !self.config.general.hide_missing || item_exists(item) {
-                        pinned_items.push(item.clone());
-                    }
+                if item.pinned && (!self.config.general.hide_missing || item_exists(item)) {
+                    pinned_items.push(item.clone());
                 }
+            }
+        }
+        for item in &self.config.pinned_extras {
+            if !self.config.general.hide_missing || item_exists(item) {
+                pinned_items.push(item.clone());
             }
         }
 
@@ -252,7 +300,6 @@ impl AppState {
                 .filter(|it| !self.config.general.hide_missing || item_exists(it))
                 .cloned()
                 .collect();
-            // Nothing from this page is installed here.
             if items.is_empty() && !p.items.is_empty() && self.config.general.hide_missing {
                 continue;
             }
@@ -262,6 +309,59 @@ impl AppState {
                 subtitle: p.subtitle.clone(),
                 icon: p.icon.clone(),
                 accent: p.accent.clone(),
+                items,
+            });
+        }
+
+        if !self.shelf.items.is_empty() {
+            let items = self
+                .shelf
+                .items
+                .iter()
+                .map(|s| {
+                    action_item(
+                        s.name.clone(),
+                        s.path.clone(),
+                        format!("action:shelf:{}", s.path),
+                        "FL",
+                        "#38BDF8",
+                        s.pinned,
+                    )
+                })
+                .collect();
+            pages.push(VirtualPage {
+                id: "__shelf__".to_string(),
+                title: "File Shelf".to_string(),
+                subtitle: "Reference-only dropped files · Click to open, right-click to copy/pin/remove".to_string(),
+                icon: "doc".to_string(),
+                accent: "#38BDF8".to_string(),
+                items,
+            });
+        }
+
+        if self.config.general.clipboard_history {
+            let items = self
+                .clipboard
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    action_item(
+                        c.preview.clone(),
+                        format!("{} chars · Click to copy", c.text.chars().count()),
+                        format!("action:clip:{i}"),
+                        "CP",
+                        "#A78BFA",
+                        c.pinned,
+                    )
+                })
+                .collect();
+            pages.push(VirtualPage {
+                id: "__clip__".to_string(),
+                title: "Clipboard".to_string(),
+                subtitle: "Memory-only history (password-manager copies skipped) · Right-click to pin/clear".to_string(),
+                icon: "doc".to_string(),
+                accent: "#A78BFA".to_string(),
                 items,
             });
         }
@@ -281,12 +381,115 @@ impl AppState {
     }
 
     pub fn rebuild_displayed(&mut self) {
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let raw_q = self.search_query.trim();
+        let q = raw_q.to_lowercase();
         let mut items = Vec::new();
 
         if q.is_empty() {
             if let Some(page) = self.pages.get(self.active_page) {
                 items = page.items.clone();
+            }
+        } else if let Some(expr) = raw_q.strip_prefix('=') {
+            if let Some(val) = eval_math(expr) {
+                let s = format_math(val);
+                items.push(action_item(
+                    format!("= {s}"),
+                    format!("{expr} · Enter to copy"),
+                    format!("action:copy:{s}"),
+                    "=",
+                    "#10B981",
+                    false,
+                ));
+            }
+        } else if let Some(cmd) = raw_q.strip_prefix('>') {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                items.push(action_item(
+                    format!("Run: {cmd}"),
+                    "Open in terminal · Enter or click to execute".to_string(),
+                    format!("action:term:{cmd}"),
+                    ">_",
+                    "#60A5FA",
+                    false,
+                ));
+            }
+        } else if let Some(wq) = raw_q.strip_prefix('?') {
+            let wq = wq.trim();
+            if !wq.is_empty() {
+                items.push(action_item(
+                    format!("Search web: {wq}"),
+                    "Open DuckDuckGo in default browser".to_string(),
+                    format!("action:web:{wq}"),
+                    "?",
+                    "#34D399",
+                    false,
+                ));
+            }
+        } else if let Some(dur) = raw_q
+            .strip_prefix("timer ")
+            .or_else(|| raw_q.strip_prefix("t "))
+        {
+            let dur = dur.trim();
+            if self.timer.is_active() {
+                let lbl = if self.timer.is_running() { "Pause timer" } else { "Resume timer" };
+                items.push(action_item(
+                    format!("{lbl} ({})", self.timer.format_mmss()),
+                    "Current focus timer".to_string(),
+                    "action:timer:toggle".to_string(),
+                    "TM",
+                    "#F59E0B",
+                    false,
+                ));
+                items.push(action_item(
+                    "Stop focus timer".to_string(),
+                    "Cancel countdown and stop timer".to_string(),
+                    "action:timer:stop".to_string(),
+                    "TM",
+                    "#EF4444",
+                    false,
+                ));
+            }
+            if let Some(secs) = parse_duration_secs(dur) {
+                let pretty = if secs >= 3600 {
+                    format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+                } else if secs >= 60 {
+                    format!("{}m {}s", secs / 60, secs % 60)
+                } else {
+                    format!("{secs}s")
+                };
+                items.push(action_item(
+                    format!("Start {pretty} timer"),
+                    "Countdown shown in Dynamic Island (zero CPU when idle)".to_string(),
+                    format!("action:timer:{secs}"),
+                    "TM",
+                    "#F59E0B",
+                    false,
+                ));
+            }
+        } else if let Some(filt) = raw_q.strip_prefix("kill ") {
+            for (pid, name) in list_processes(filt, 24) {
+                items.push(action_item(
+                    name,
+                    format!("PID {pid} · Enter or click to terminate"),
+                    format!("action:kill:{pid}"),
+                    "PID",
+                    "#EF4444",
+                    false,
+                ));
+            }
+        } else if self.config.general.clipboard_history && q.starts_with("clip ") {
+            let filt = raw_q[5..].trim().to_lowercase();
+            for (i, c) in self.clipboard.items.iter().enumerate() {
+                if filt.is_empty() || c.text.to_lowercase().contains(&filt) {
+                    items.push(action_item(
+                        c.preview.clone(),
+                        format!("{} chars · Click to copy", c.text.chars().count()),
+                        format!("action:clip:{i}"),
+                        "CP",
+                        "#A78BFA",
+                        c.pinned,
+                    ));
+                }
             }
         } else {
             let mut seen = HashSet::new();
@@ -294,18 +497,14 @@ impl AppState {
             let mut sub_matches = Vec::new();
 
             let mut consider = |it: &ItemConfig| {
-                let key = format!(
-                    "{}|{}",
-                    it.name.to_ascii_lowercase(),
-                    it.target.to_ascii_lowercase()
-                );
+                let key = format!("{}|{}", it.name.to_lowercase(), it.target.to_lowercase());
                 if !seen.insert(key) {
                     return;
                 }
-                let name_l = it.name.to_ascii_lowercase();
-                let sub_l = it.subtitle.to_ascii_lowercase();
-                let sec_l = it.section.to_ascii_lowercase();
-                let tgt_l = it.target.to_ascii_lowercase();
+                let name_l = it.name.to_lowercase();
+                let sub_l = it.subtitle.to_lowercase();
+                let sec_l = it.section.to_lowercase();
+                let tgt_l = it.target.to_lowercase();
                 if name_l.starts_with(&q) {
                     prefix_matches.push(it.clone());
                 } else if name_l.contains(&q)
@@ -324,11 +523,27 @@ impl AppState {
                     }
                 }
             }
+            for it in &self.config.pinned_extras {
+                if !self.config.general.hide_missing || item_exists(it) {
+                    consider(it);
+                }
+            }
             for it in &self.all_apps {
                 consider(it);
             }
-            prefix_matches.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-            sub_matches.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            for s in &self.shelf.items {
+                let it = action_item(
+                    s.name.clone(),
+                    s.path.clone(),
+                    format!("action:shelf:{}", s.path),
+                    "FL",
+                    "#38BDF8",
+                    s.pinned,
+                );
+                consider(&it);
+            }
+            prefix_matches.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            sub_matches.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             items.extend(prefix_matches);
             items.extend(sub_matches);
         }
@@ -373,15 +588,26 @@ impl AppState {
             None
         };
 
+        let sidebar_rect = RectF::new(0.0, HEADER_H, SIDEBAR_W, (h - HEADER_H - FOOTER_H).max(60.0));
+        let count = self.pages.len().max(1);
+        let avail_nav_h = (sidebar_rect.h - NAV_TOP * 2.0).max(40.0);
+        // Auto-compact nav row height so 12–16 pages fit cleanly without clipping behind the footer.
+        let ideal_step = (avail_nav_h + NAV_GAP) / count as f32;
+        let nav_h = (ideal_step - NAV_GAP).clamp(28.0, NAV_ITEM_H);
+        let nav_gap = if nav_h < 34.0 { 2.0 } else { NAV_GAP };
+
         let mut nav_items = Vec::with_capacity(self.pages.len());
         let mut ny = HEADER_H + NAV_TOP;
         for i in 0..self.pages.len() {
             nav_items.push(NavLayout {
                 page_idx: i,
-                rect: RectF::new(10.0, ny, SIDEBAR_W - 20.0, NAV_ITEM_H),
+                rect: RectF::new(10.0, ny, SIDEBAR_W - 20.0, nav_h),
             });
-            ny += NAV_ITEM_H + NAV_GAP;
+            ny += nav_h + nav_gap;
         }
+        let sidebar_total_h = (ny - HEADER_H + NAV_TOP - nav_gap).max(0.0);
+        let sidebar_max_scroll = (sidebar_total_h - sidebar_rect.h).max(0.0);
+        self.sidebar_scroll_y = self.sidebar_scroll_y.clamp(0.0, sidebar_max_scroll);
 
         let content_rect = RectF::new(
             SIDEBAR_W,
@@ -390,7 +616,7 @@ impl AppState {
             h - HEADER_H - FOOTER_H,
         );
 
-        let avail_w = content_rect.w - CONTENT_PAD_X * 2.0 - 8.0; // leave room for scrollbar
+        let avail_w = content_rect.w - CONTENT_PAD_X * 2.0 - 8.0;
         let card_w = ((avail_w - CARD_GAP * (cols.saturating_sub(1) as f32)) / cols as f32).max(120.0);
 
         let mut sections = Vec::new();
@@ -407,10 +633,34 @@ impl AppState {
                 .get(self.active_page)
                 .map(|p| p.id.as_str())
                 .unwrap_or("");
-            let banner_override = if active_id == "tools" {
-                self.usage.as_ref().map(fleet_banner_text)
-            } else {
-                None
+            let banner_override = match active_id {
+                "tools" => self.usage.as_ref().map(|snap| {
+                    let base = fleet_banner_text(snap);
+                    if snap.from_cache_only && snap.note.is_empty() {
+                        format!("{base} · cached")
+                    } else {
+                        base
+                    }
+                }),
+                "tokengauge" => self.usage.as_ref().map(|snap| {
+                    if !snap.note.is_empty() {
+                        return snap.note.clone();
+                    }
+                    let mut parts = Vec::new();
+                    if let Some(hint) = best_headroom_hint(snap) {
+                        parts.push(hint);
+                    }
+                    if let Some(age) = fmt_age(snap.captured_at) {
+                        parts.push(if snap.from_cache_only {
+                            format!("Cached ({age})")
+                        } else {
+                            format!("Updated {age}")
+                        });
+                    }
+                    parts.push("Click to refresh · Right-click to open".to_string());
+                    parts.join("  ·  ")
+                }),
+                _ => None,
             };
             let banner_text = banner_override.or_else(|| {
                 self.pages
@@ -446,10 +696,10 @@ impl AppState {
                         usage_fleet_strip = Some(sr);
                         cur_y += 38.0;
 
-                        let ucols = 2usize;
+                        let ucols = if avail_w >= 1020.0 { 3usize } else { 2usize };
                         let ugap = 10.0;
                         let ucard_h = 54.0;
-                        let ucard_w = ((avail_w - ugap) / ucols as f32).max(160.0);
+                        let ucard_w = ((avail_w - ugap * (ucols.saturating_sub(1) as f32)) / ucols as f32).max(160.0);
                         for idx in 0..snap.accounts.len() {
                             let col = idx % ucols;
                             let row = idx / ucols;
@@ -467,7 +717,7 @@ impl AppState {
         if searching {
             sections.push(SectionLayout {
                 title: format!(
-                    "Search results ({})",
+                    "Results ({}) · Prefixes: = math · > cmd · ? web · t 25m · kill",
                     self.displayed_items.len()
                 ),
                 y: cur_y,
@@ -488,34 +738,27 @@ impl AppState {
                 cur_y += (rows as f32) * (CARD_H + CARD_GAP);
             }
         } else {
-            // Group contiguous items sharing the same `section` (or render ungrouped first).
             let mut i = 0;
             let mut last_section: Option<String> = None;
             while i < self.displayed_items.len() {
                 let sec_name = self.displayed_items[i].section.trim().to_string();
-                let show_sec = if !sec_name.is_empty() {
-                    sec_name
-                } else {
-                    String::new()
-                };
-                if last_section.as_deref() != Some(show_sec.as_str()) {
-                    if !show_sec.is_empty() {
+                if last_section.as_deref() != Some(sec_name.as_str()) {
+                    if !sec_name.is_empty() {
                         if last_section.is_some() {
                             cur_y += 10.0;
                         }
                         sections.push(SectionLayout {
-                            title: show_sec.clone(),
+                            title: sec_name.clone(),
                             y: cur_y,
                         });
                         cur_y += SECTION_H;
                     }
-                    last_section = Some(show_sec.clone());
+                    last_section = Some(sec_name.clone());
                 }
 
-                // Gather run of items belonging to this section.
                 let start = i;
                 while i < self.displayed_items.len()
-                    && self.displayed_items[i].section.trim() == show_sec
+                    && self.displayed_items[i].section.trim() == sec_name
                 {
                     i += 1;
                 }
@@ -537,12 +780,7 @@ impl AppState {
 
         let total_content_h = cur_y + 12.0;
         let max_scroll = (total_content_h - content_rect.h).max(0.0);
-        if self.scroll_y > max_scroll {
-            self.scroll_y = max_scroll;
-        }
-        if self.scroll_y < 0.0 {
-            self.scroll_y = 0.0;
-        }
+        self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
 
         let fy = h - FOOTER_H + 8.0;
         let fh = FOOTER_H - 16.0;
@@ -568,6 +806,7 @@ impl AppState {
             config_btn,
             reload_btn,
             close_btn,
+            sidebar_rect,
             content_rect,
             nav_items,
             page_banner,
@@ -578,6 +817,8 @@ impl AppState {
             footer_btns: footer_arr,
             total_content_h,
             max_scroll,
+            sidebar_total_h,
+            sidebar_max_scroll,
         };
     }
 
@@ -599,9 +840,12 @@ impl AppState {
         if self.layout.search_rect.contains(lx, ly) {
             return HitTarget::SearchBox;
         }
-        for nav in &self.layout.nav_items {
-            if nav.rect.contains(lx, ly) {
-                return HitTarget::Nav(nav.page_idx);
+        if self.layout.sidebar_rect.contains(lx, ly) {
+            let sy = ly + self.sidebar_scroll_y;
+            for nav in &self.layout.nav_items {
+                if lx >= nav.rect.x && lx <= nav.rect.right() && sy >= nav.rect.y && sy <= nav.rect.bottom() {
+                    return HitTarget::Nav(nav.page_idx);
+                }
             }
         }
         for (btn, r) in &self.layout.footer_btns {
@@ -617,11 +861,10 @@ impl AppState {
                 }
             }
             for card in &self.layout.cards {
-                let card_y_rel = card.rect.y;
                 if lx >= card.rect.x
                     && lx <= card.rect.right()
-                    && cy >= card_y_rel
-                    && cy <= card_y_rel + card.rect.h
+                    && cy >= card.rect.y
+                    && cy <= card.rect.bottom()
                 {
                     return HitTarget::Card(card.item_idx);
                 }
@@ -640,6 +883,9 @@ impl AppState {
     }
 
     pub fn toggle_pin(&mut self, item: &ItemConfig) -> bool {
+        if item.target.starts_with("action:") {
+            return false;
+        }
         let mut found = false;
         let mut now_pinned = false;
         for page in &mut self.config.pages {
@@ -654,13 +900,18 @@ impl AppState {
             }
         }
         if !found {
-            // Pinning an item from auto-scanned All Apps: add it to first page (or create "Custom").
-            let mut copy = item.clone();
-            copy.pinned = true;
-            copy.section = "Pinned Extras".to_string();
-            now_pinned = true;
-            if let Some(last) = self.config.pages.last_mut() {
-                last.items.push(copy);
+            if let Some(pos) = self.config.pinned_extras.iter().position(|it| {
+                it.name.eq_ignore_ascii_case(&item.name)
+                    && it.target.eq_ignore_ascii_case(&item.target)
+            }) {
+                self.config.pinned_extras.remove(pos);
+                now_pinned = false;
+            } else {
+                let mut copy = item.clone();
+                copy.pinned = true;
+                copy.section = "Pinned Extras".to_string();
+                self.config.pinned_extras.push(copy);
+                now_pinned = true;
             }
         }
         self.rebuild_pages();
@@ -672,11 +923,14 @@ impl AppState {
         let mut seen = HashSet::new();
         for p in &self.config.pages {
             for it in &p.items {
-                seen.insert(format!("{}|{}", it.name.to_ascii_lowercase(), it.target.to_ascii_lowercase()));
+                seen.insert(format!("{}|{}", it.name.to_lowercase(), it.target.to_lowercase()));
             }
         }
+        for it in &self.config.pinned_extras {
+            seen.insert(format!("{}|{}", it.name.to_lowercase(), it.target.to_lowercase()));
+        }
         for it in &self.all_apps {
-            seen.insert(format!("{}|{}", it.name.to_ascii_lowercase(), it.target.to_ascii_lowercase()));
+            seen.insert(format!("{}|{}", it.name.to_lowercase(), it.target.to_lowercase()));
         }
         seen.len()
     }

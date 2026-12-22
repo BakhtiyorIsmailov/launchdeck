@@ -3,27 +3,34 @@ use crate::config::{EdgePosition, ItemConfig, ItemKind};
 use crate::icons::IconCache;
 use crate::theme::{parse_hex_color, rgb, rgba, with_alpha, Theme};
 use crate::ui::{AppState, FooterButton, HeaderButton, HitTarget, RectF, FOOTER_H, HEADER_H, SIDEBAR_W};
-use crate::usage::{fmt_age, fmt_tokens, island_pills, match_account_for_item, AccountUsage, BarKind, UsageSnapshot};
+use crate::usage::{
+    fmt_age, fmt_pct, fmt_tokens, island_pills, match_account_for_item, time_until_short_at,
+    unix_now, AccountUsage, BarKind, UsageSnapshot,
+};
 use std::mem::size_of;
-use windows::core::{w, HSTRING, Interface};
+use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTypography,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -35,7 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 pub struct Renderer {
     d2d_factory: ID2D1Factory,
-    _dwrite_factory: IDWriteFactory,
+    dwrite_factory: IDWriteFactory,
+    tnum_typo: Option<IDWriteTypography>,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     island_rt: Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)>,
@@ -61,6 +69,64 @@ pub struct Renderer {
     pub icons: IconCache,
 }
 
+fn bar_color(theme: &Theme, kind: BarKind) -> D2D1_COLOR_F {
+    match kind {
+        BarKind::Ok => theme.status_ok,
+        BarKind::Warning => theme.status_warn,
+        BarKind::Critical => theme.status_crit,
+        BarKind::Share => theme.status_share,
+    }
+}
+
+fn status_text_color(theme: &Theme, kind: BarKind) -> D2D1_COLOR_F {
+    match kind {
+        BarKind::Ok => theme.text_ok,
+        BarKind::Warning => theme.text_warn,
+        BarKind::Critical => theme.text_crit,
+        BarKind::Share => theme.text_secondary,
+    }
+}
+
+fn fill_rr(rt: &ID2D1DCRenderTarget, brush: &ID2D1SolidColorBrush, r: RectF, rad: f32, c: D2D1_COLOR_F) {
+    unsafe {
+        brush.SetColor(&c);
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.x,
+                    top: r.y,
+                    right: r.right(),
+                    bottom: r.bottom(),
+                },
+                radiusX: rad,
+                radiusY: rad,
+            },
+            brush,
+        );
+    }
+}
+
+fn stroke_rr(rt: &ID2D1DCRenderTarget, brush: &ID2D1SolidColorBrush, r: RectF, rad: f32, c: D2D1_COLOR_F, width: f32) {
+    unsafe {
+        brush.SetColor(&c);
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.x,
+                    top: r.y,
+                    right: r.right(),
+                    bottom: r.bottom(),
+                },
+                radiusX: rad,
+                radiusY: rad,
+            },
+            brush,
+            width,
+            None,
+        );
+    }
+}
+
 impl Renderer {
     pub fn new() -> Result<Self, String> {
         unsafe {
@@ -70,6 +136,13 @@ impl Renderer {
             let dwrite_factory: IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                     .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
+
+            let tnum_typo = dwrite_factory.CreateTypography().ok().inspect(|t| {
+                let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                });
+            });
 
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -134,7 +207,8 @@ impl Renderer {
             let mem_dc = CreateCompatibleDC(None);
             Ok(Self {
                 d2d_factory,
-                _dwrite_factory: dwrite_factory,
+                dwrite_factory,
+                tnum_typo,
                 rt,
                 brush,
                 island_rt: None,
@@ -235,43 +309,11 @@ impl Renderer {
     }
 
     fn fill_round(&self, r: RectF, rad: f32, c: D2D1_COLOR_F) {
-        self.set_color(c);
-        unsafe {
-            self.rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: r.x,
-                        top: r.y,
-                        right: r.right(),
-                        bottom: r.bottom(),
-                    },
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &self.brush,
-            );
-        }
+        fill_rr(&self.rt, &self.brush, r, rad, c);
     }
 
     fn stroke_round(&self, r: RectF, rad: f32, c: D2D1_COLOR_F, width: f32) {
-        self.set_color(c);
-        unsafe {
-            self.rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: r.x,
-                        top: r.y,
-                        right: r.right(),
-                        bottom: r.bottom(),
-                    },
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &self.brush,
-                width,
-                None,
-            );
-        }
+        stroke_rr(&self.rt, &self.brush, r, rad, c, width);
     }
 
     fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, c: D2D1_COLOR_F, width: f32) {
@@ -287,15 +329,44 @@ impl Renderer {
         }
     }
 
-    fn draw_text(&self, text: &str, fmt: &IDWriteTextFormat, r: RectF, c: D2D1_COLOR_F) {
+    fn draw_text_on(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        r: RectF,
+        c: D2D1_COLOR_F,
+        tabular: bool,
+    ) {
         if text.is_empty() {
             return;
         }
         let hs = HSTRING::from(text);
         let wide = hs.as_wide();
-        self.set_color(c);
         unsafe {
-            self.rt.DrawText(
+            brush.SetColor(&c);
+            if tabular && text.bytes().any(|b| b.is_ascii_digit()) {
+                if let Some(typo) = &self.tnum_typo {
+                    if let Ok(layout) = self.dwrite_factory.CreateTextLayout(wide, fmt, r.w.max(1.0), r.h.max(1.0)) {
+                        let _ = layout.SetTypography(
+                            typo,
+                            DWRITE_TEXT_RANGE {
+                                startPosition: 0,
+                                length: wide.len() as u32,
+                            },
+                        );
+                        rt.DrawTextLayout(
+                            D2D_POINT_2F { x: r.x, y: r.y },
+                            &layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                        return;
+                    }
+                }
+            }
+            rt.DrawText(
                 wide,
                 fmt,
                 &D2D_RECT_F {
@@ -304,10 +375,132 @@ impl Renderer {
                     right: r.right(),
                     bottom: r.bottom(),
                 },
-                &self.brush,
+                brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+    }
+
+    fn draw_text(&self, text: &str, fmt: &IDWriteTextFormat, r: RectF, c: D2D1_COLOR_F) {
+        self.draw_text_on(&self.rt, &self.brush, text, fmt, r, c, false);
+    }
+
+    fn draw_text_tnum(&self, text: &str, fmt: &IDWriteTextFormat, r: RectF, c: D2D1_COLOR_F) {
+        self.draw_text_on(&self.rt, &self.brush, text, fmt, r, c, true);
+    }
+
+    fn draw_ring(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        frac: f32,
+        track_c: D2D1_COLOR_F,
+        fg_c: D2D1_COLOR_F,
+        stroke_w: f32,
+    ) {
+        stroke_rr(
+            rt,
+            brush,
+            RectF::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
+            radius,
+            track_c,
+            stroke_w,
+        );
+        let frac = frac.clamp(0.0, 1.0);
+        if frac <= 0.01 {
+            return;
+        }
+        if frac >= 0.995 {
+            stroke_rr(
+                rt,
+                brush,
+                RectF::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
+                radius,
+                fg_c,
+                stroke_w,
+            );
+            return;
+        }
+        let start_a = -std::f32::consts::FRAC_PI_2;
+        let end_a = start_a + frac * std::f32::consts::TAU;
+        let p0 = D2D_POINT_2F {
+            x: cx + radius * start_a.cos(),
+            y: cy + radius * start_a.sin(),
+        };
+        let p1 = D2D_POINT_2F {
+            x: cx + radius * end_a.cos(),
+            y: cy + radius * end_a.sin(),
+        };
+        unsafe {
+            let Ok(geo) = self.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: p1,
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if frac > 0.5 {
+                    D2D1_ARC_SIZE_LARGE
+                } else {
+                    D2D1_ARC_SIZE_SMALL
+                },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                brush.SetColor(&fg_c);
+                rt.DrawGeometry(&geo, brush, stroke_w, None);
+            }
+        }
+    }
+
+    fn fill_notch_shape(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        r: RectF,
+        rad: f32,
+        c: D2D1_COLOR_F,
+        stroke: Option<(D2D1_COLOR_F, f32)>,
+    ) {
+        let rad = rad.min(r.h * 0.85).min(r.w * 0.5);
+        unsafe {
+            let Ok(geo) = self.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(D2D_POINT_2F { x: r.x, y: r.y }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(D2D_POINT_2F { x: r.right(), y: r.y });
+            sink.AddLine(D2D_POINT_2F { x: r.right(), y: r.bottom() - rad });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: r.right() - rad, y: r.bottom() },
+                size: D2D_SIZE_F { width: rad, height: rad },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(D2D_POINT_2F { x: r.x + rad, y: r.bottom() });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: r.x, y: r.bottom() - rad },
+                size: D2D_SIZE_F { width: rad, height: rad },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                brush.SetColor(&c);
+                rt.FillGeometry(&geo, brush, None);
+                if let Some((sc, sw)) = stroke {
+                    brush.SetColor(&sc);
+                    rt.DrawGeometry(&geo, brush, sw, None);
+                }
+            }
         }
     }
 
@@ -326,7 +519,6 @@ impl Renderer {
                 self.draw_line(cx - 1.8, cy - 1.5, cx, cy - 5.5, c, 1.5);
             }
             "spark" => {
-                // Crisp 4-point spark diamond + corner glint
                 self.draw_line(cx, cy - 6.5, cx + 2.0, cy - 2.0, c, 1.6);
                 self.draw_line(cx + 2.0, cy - 2.0, cx + 6.5, cy, c, 1.6);
                 self.draw_line(cx + 6.5, cy, cx + 2.0, cy + 2.0, c, 1.6);
@@ -338,7 +530,6 @@ impl Renderer {
                 self.fill_round(RectF::new(cx + 4.0, cy - 6.5, 2.5, 2.5), 1.0, c);
             }
             "gauge" => {
-                // Crisp speedometer gauge icon
                 self.stroke_round(RectF::new(cx - 5.8, cy - 5.4, 11.6, 11.6), 5.8, c, 1.45);
                 self.draw_line(cx, cy + 0.6, cx + 3.2, cy - 2.8, c, 1.5);
                 self.fill_round(RectF::new(cx - 1.3, cy - 0.7, 2.6, 2.6), 1.3, c);
@@ -377,7 +568,6 @@ impl Renderer {
                 self.draw_line(cx + 4.6, cy, cx + 6.6, cy, c, 1.6);
             }
             _ => {
-                // Crisp 2x2 grid
                 self.fill_round(RectF::new(cx - 5.2, cy - 5.2, 4.2, 4.2), 1.0, c);
                 self.fill_round(RectF::new(cx + 1.0, cy - 5.2, 4.2, 4.2), 1.0, c);
                 self.fill_round(RectF::new(cx - 5.2, cy + 1.0, 4.2, 4.2), 1.0, c);
@@ -386,7 +576,16 @@ impl Renderer {
         }
     }
 
-    fn draw_card(&mut self, state: &AppState, theme: &Theme, item: &ItemConfig, rect: RectF, idx: usize, missing: bool, page_accent: D2D1_COLOR_F) {
+    fn draw_card(
+        &mut self,
+        state: &AppState,
+        theme: &Theme,
+        item: &ItemConfig,
+        rect: RectF,
+        idx: usize,
+        missing: bool,
+        page_accent: D2D1_COLOR_F,
+    ) {
         let is_hover = state.hover == HitTarget::Card(idx);
         let is_pressed = state.pressed == HitTarget::Card(idx);
         let is_selected = state.selected_card == Some(idx);
@@ -411,17 +610,24 @@ impl Renderer {
         };
 
         self.fill_round(rect, 9.0, bg);
+        if !theme.is_light {
+            // Subtle glossy top glass sheen matching the Dynamic Island finish.
+            self.fill_round(
+                RectF::new(rect.x + 10.0, rect.y + 1.0, (rect.w - 20.0).max(8.0), 0.9),
+                0.45,
+                with_alpha(theme.island_highlight, if is_hover || is_selected { 0.55 } else { 0.26 }),
+            );
+        }
         self.stroke_round(rect, 9.0, border, if is_selected || is_hover { 1.3 } else { 1.0 });
 
-        // Icon box on the left
         let icon_box = RectF::new(rect.x + 11.0, rect.y + (rect.h - 36.0) * 0.5, 36.0, 36.0);
         let loaded_bmp = self
             .rt
             .cast::<windows::Win32::Graphics::Direct2D::ID2D1RenderTarget>()
             .ok()
-            .and_then(|base_rt| self.icons.get_or_load(&base_rt, item));
+            .and_then(|base_rt| self.icons.get_or_load(&base_rt, item, state.dpi_scale));
         if let Some(bmp) = loaded_bmp {
-            self.fill_round(icon_box, 8.0, with_alpha(rgb(255, 255, 255), 0.04));
+            self.fill_round(icon_box, 8.0, theme.nav_hover);
             let dest = D2D_RECT_F {
                 left: icon_box.x + 4.0,
                 top: icon_box.y + 4.0,
@@ -441,7 +647,7 @@ impl Renderer {
             let badge_bg = if missing {
                 with_alpha(theme.text_muted, 0.22)
             } else {
-                with_alpha(accent, 0.24)
+                with_alpha(accent, if theme.is_light { 0.16 } else { 0.24 })
             };
             self.fill_round(icon_box, 8.0, badge_bg);
             self.stroke_round(icon_box, 8.0, with_alpha(accent, if missing { 0.2 } else { 0.55 }), 1.0);
@@ -458,21 +664,37 @@ impl Renderer {
             self.draw_text(&badge_text, &self.fmt_badge, icon_box, text_col);
         }
 
-        // Kind pill badge (top-right) for CLI / UWP / URL
-        let pill_info = match item.kind {
-            ItemKind::Cli => Some(("CLI", with_alpha(accent, 0.26), theme.text_primary)),
-            ItemKind::Uwp => Some(("APP", with_alpha(rgb(56, 189, 248), 0.18), theme.text_secondary)),
-            ItemKind::Url => Some(("WEB", with_alpha(rgb(52, 211, 153), 0.18), theme.text_secondary)),
-            ItemKind::System => Some(("SYS", with_alpha(rgb(251, 191, 36), 0.18), theme.text_secondary)),
-            ItemKind::App => None,
+        let pill_info = if item.target.starts_with("action:copy:") {
+            Some(("CALC", with_alpha(theme.status_ok, 0.22), theme.text_primary))
+        } else if item.target.starts_with("action:term:") {
+            Some(("CMD", with_alpha(theme.accent, 0.24), theme.text_primary))
+        } else if item.target.starts_with("action:web:") {
+            Some(("WEB", with_alpha(theme.status_ok, 0.20), theme.text_secondary))
+        } else if item.target.starts_with("action:timer:") {
+            Some(("TMR", with_alpha(theme.status_warn, 0.24), theme.text_primary))
+        } else if item.target.starts_with("action:kill:") {
+            Some(("PID", with_alpha(theme.status_crit, 0.24), theme.text_primary))
+        } else if item.target.starts_with("action:clip:") {
+            Some(("CLIP", with_alpha(accent, 0.22), theme.text_secondary))
+        } else if item.target.starts_with("action:shelf:") {
+            Some(("FILE", with_alpha(theme.status_share, 0.20), theme.text_secondary))
+        } else {
+            match item.kind {
+                ItemKind::Cli => Some(("CLI", with_alpha(accent, 0.24), theme.text_primary)),
+                ItemKind::Uwp => Some(("APP", with_alpha(theme.status_share, 0.18), theme.text_secondary)),
+                ItemKind::Url => Some(("WEB", with_alpha(theme.status_ok, 0.18), theme.text_secondary)),
+                ItemKind::System => Some(("SYS", with_alpha(theme.status_warn, 0.18), theme.text_secondary)),
+                ItemKind::App => None,
+            }
         };
         let pill_reserve = if let Some((label, pbg, pfg)) = pill_info {
-            let pr = RectF::new(rect.right() - 36.0, rect.y + 8.0, 28.0, 15.0);
+            let pw = if label.len() > 3 { 32.0 } else { 28.0 };
+            let pr = RectF::new(rect.right() - pw - 8.0, rect.y + 8.0, pw, 15.0);
             self.fill_round(pr, 4.0, pbg);
             self.draw_text(label, &self.fmt_pill, pr, pfg);
-            32.0
+            pw + 4.0
         } else if item.pinned {
-            self.fill_round(RectF::new(rect.right() - 14.0, rect.y + 10.0, 5.0, 5.0), 2.5, rgb(245, 158, 11));
+            self.fill_round(RectF::new(rect.right() - 14.0, rect.y + 10.0, 5.0, 5.0), 2.5, theme.status_warn);
             10.0
         } else {
             0.0
@@ -498,23 +720,10 @@ impl Renderer {
             .and_then(|snap| match_account_for_item(snap, &item.name).map(|acc| (snap, acc)))
             .map(|(snap, acc)| acc.to_display(snap.warning_pct, snap.critical_pct, &snap.token_basis));
 
-        let bar_color = |kind: BarKind| match kind {
-            BarKind::Ok => rgb(34, 197, 94),
-            BarKind::Warning => rgb(245, 158, 11),
-            BarKind::Critical => rgb(239, 68, 68),
-            BarKind::Share => rgb(56, 189, 248),
-        };
-
         let (sub, sub_col) = if missing {
             ("Not found".to_string(), theme.text_muted)
         } else if let Some(ref u) = live_usage {
-            let col = match u.bar_kind {
-                BarKind::Critical => rgb(252, 165, 165),
-                BarKind::Warning => rgb(253, 224, 71),
-                BarKind::Ok => rgb(134, 239, 172),
-                BarKind::Share => theme.text_secondary,
-            };
-            (u.text.clone(), col)
+            (u.text.clone(), status_text_color(theme, u.bar_kind))
         } else if !item.subtitle.trim().is_empty() {
             (item.subtitle.trim().to_string(), theme.text_secondary)
         } else {
@@ -528,29 +737,24 @@ impl Renderer {
             (fallback, theme.text_secondary)
         };
         let sub_tw = (rect.right() - tx - 10.0).max(40.0);
-        self.draw_text(
+        self.draw_text_tnum(
             &sub,
             &self.fmt_card_sub,
             RectF::new(tx, rect.y + 30.0, sub_tw, 17.0),
             sub_col,
         );
 
-        // Slim bottom usage/limit progress bar for tiles with live usage.
         if let Some(u) = live_usage {
             let bar_x = rect.x + 11.0;
             let bar_w = (rect.w - 22.0).max(20.0);
             let bar_y = rect.bottom() - 5.5;
-            self.fill_round(
-                RectF::new(bar_x, bar_y, bar_w, 2.5),
-                1.25,
-                with_alpha(rgb(255, 255, 255), 0.08),
-            );
+            self.fill_round(RectF::new(bar_x, bar_y, bar_w, 2.5), 1.25, theme.track_bg);
             if u.bar_frac > 0.005 {
                 let fill_w = (bar_w * u.bar_frac).max(4.0);
                 self.fill_round(
                     RectF::new(bar_x, bar_y, fill_w, 2.5),
                     1.25,
-                    bar_color(u.bar_kind),
+                    bar_color(theme, u.bar_kind),
                 );
             }
         }
@@ -564,22 +768,16 @@ impl Renderer {
         acc: &AccountUsage,
         rect: RectF,
         idx: usize,
+        now: i64,
     ) {
         let hovered = state.hover == HitTarget::UsageCard(idx);
-        let five = acc.five_hour.to_bar(snap.warning_pct, snap.critical_pct, &snap.token_basis);
-        let week = acc.weekly.to_bar(snap.warning_pct, snap.critical_pct, &snap.token_basis);
-        let bar_color = |kind: BarKind| match kind {
-            BarKind::Ok => rgb(34, 197, 94),
-            BarKind::Warning => rgb(245, 158, 11),
-            BarKind::Critical => rgb(239, 68, 68),
-            BarKind::Share => rgb(56, 189, 248),
-        };
-        // The border follows whichever window is in worse shape.
+        let five = acc.five_hour.to_bar(snap.warning_pct, snap.critical_pct, &snap.token_basis, now);
+        let week = acc.weekly.to_bar(snap.warning_pct, snap.critical_pct, &snap.token_basis, now);
         let worst = five.bar_kind.max(week.bar_kind);
         let border = if hovered {
-            with_alpha(bar_color(worst), 0.80)
+            with_alpha(bar_color(theme, worst), 0.80)
         } else if worst == BarKind::Critical {
-            with_alpha(bar_color(worst), 0.45)
+            with_alpha(bar_color(theme, worst), 0.48)
         } else {
             theme.card_border
         };
@@ -592,6 +790,13 @@ impl Renderer {
                 theme.card_bg
             },
         );
+        if !theme.is_light {
+            self.fill_round(
+                RectF::new(rect.x + 10.0, rect.y + 1.0, (rect.w - 20.0).max(8.0), 0.9),
+                0.45,
+                with_alpha(theme.island_highlight, if hovered { 0.55 } else { 0.26 }),
+            );
+        }
         self.stroke_round(rect, 8.0, border, if hovered { 1.3 } else { 1.0 });
 
         let idle = acc.five_hour.total_tokens <= 0.0 && acc.weekly.total_tokens <= 0.0;
@@ -608,7 +813,7 @@ impl Renderer {
             theme.text_primary,
         );
         if note_w > 0.0 {
-            self.draw_text(
+            self.draw_text_tnum(
                 &format!("30D {}", fmt_tokens(acc.monthly_tokens)),
                 &self.fmt_card_sub,
                 RectF::new(rect.right() - note_w - 10.0, rect.y + 5.0, note_w, 15.0),
@@ -617,12 +822,11 @@ impl Renderer {
         }
 
         if let Some([g5, g7, c5, c7]) = &acc.split_pools {
-            // Single Antigravity card with two side-by-side columns: Gemini | Claude/GPT.
             let mid_x = rect.x + rect.w * 0.5;
             self.fill_round(
                 RectF::new(mid_x - 0.5, rect.y + 22.0, 1.0, rect.h - 28.0),
                 0.5,
-                with_alpha(rgb(255, 255, 255), 0.10),
+                theme.divider,
             );
             let draw_half = |x0: f32, hw: f32, title: &str, w5: &crate::usage::WindowUsage, w7: &crate::usage::WindowUsage| {
                 self.draw_text(
@@ -631,7 +835,7 @@ impl Renderer {
                     RectF::new(x0 + hw - 58.0, rect.y + 5.5, 58.0, 13.0),
                     theme.text_muted,
                 );
-                let val_w = 74.0;
+                let val_w = 78.0;
                 let bx = x0 + 21.0;
                 let bw = (hw - 21.0 - val_w - 6.0).max(20.0);
                 for (wlbl, wu, y) in [("5H", w5, rect.y + 21.5), ("7D", w7, rect.y + 36.0)] {
@@ -642,7 +846,7 @@ impl Renderer {
                         theme.text_muted,
                     );
                     let track = RectF::new(bx, y + 5.5, bw, 5.0);
-                    self.fill_round(track, 2.5, with_alpha(rgb(255, 255, 255), 0.08));
+                    self.fill_round(track, 2.5, theme.track_bg);
                     let (txt, fg) = if let (true, Some(left)) = (wu.is_quota, wu.pct_left) {
                         let used = wu.pct_used.unwrap_or((100.0 - left).clamp(0.0, 100.0));
                         let kind = if used >= snap.critical_pct {
@@ -657,25 +861,20 @@ impl Renderer {
                             self.fill_round(
                                 RectF::new(track.x, track.y, (bw * frac).max(5.0), track.h),
                                 2.5,
-                                bar_color(kind),
+                                bar_color(theme, kind),
                             );
                         }
-                        let col = match kind {
-                            BarKind::Critical => rgb(252, 165, 165),
-                            BarKind::Warning => rgb(253, 224, 71),
-                            BarKind::Ok => rgb(134, 239, 172),
-                            BarKind::Share => theme.text_secondary,
-                        };
-                        let pct_str = crate::usage::fmt_pct(left);
-                        let label = match crate::usage::time_until_short(wu.reset_at) {
+                        let mark = if wu.stale { "~" } else { "" };
+                        let pct_str = format!("{mark}{}", fmt_pct(left));
+                        let label = match time_until_short_at(wu.reset_at, now) {
                             Some(wait) => format!("{pct_str} · {wait}"),
                             None => pct_str,
                         };
-                        (label, col)
+                        (label, status_text_color(theme, kind))
                     } else {
                         ("—".to_string(), theme.text_muted)
                     };
-                    self.draw_text(
+                    self.draw_text_tnum(
                         &txt,
                         &self.fmt_pill,
                         RectF::new(bx + bw + 5.0, y, val_w, 15.0),
@@ -690,7 +889,7 @@ impl Renderer {
             return;
         }
 
-        let value_w = 150.0;
+        let value_w = 152.0;
         let bar_x = rect.x + 38.0;
         let bar_w = (rect.w - 38.0 - value_w - 20.0).max(20.0);
         for (label, bar, y) in [("5H", &five, rect.y + 21.5), ("7D", &week, rect.y + 36.0)] {
@@ -701,25 +900,19 @@ impl Renderer {
                 theme.text_muted,
             );
             let track = RectF::new(bar_x, y + 5.5, bar_w, 5.0);
-            self.fill_round(track, 2.5, with_alpha(rgb(255, 255, 255), 0.08));
+            self.fill_round(track, 2.5, theme.track_bg);
             if bar.bar_frac > 0.005 {
                 self.fill_round(
                     RectF::new(track.x, track.y, (bar_w * bar.bar_frac).max(5.0), track.h),
                     2.5,
-                    bar_color(bar.bar_kind),
+                    bar_color(theme, bar.bar_kind),
                 );
             }
-            let text_col = match bar.bar_kind {
-                BarKind::Critical => rgb(252, 165, 165),
-                BarKind::Warning => rgb(253, 224, 71),
-                BarKind::Ok => rgb(134, 239, 172),
-                BarKind::Share => theme.text_secondary,
-            };
-            self.draw_text(
+            self.draw_text_tnum(
                 &bar.text,
                 &self.fmt_card_sub,
                 RectF::new(bar_x + bar_w + 8.0, y, value_w, 15.0),
-                text_col,
+                status_text_color(theme, bar.bar_kind),
             );
         }
     }
@@ -730,6 +923,7 @@ impl Renderer {
         }
         let scale = state.dpi_scale.max(0.5);
         let theme = Theme::from_name(&state.config.general.theme);
+        let now = unix_now();
         let active_page_accent = state
             .pages
             .get(state.active_page)
@@ -754,17 +948,23 @@ impl Renderer {
         let w = state.layout.width;
         let h = state.layout.height;
 
-        // Regions
         self.fill_rect(RectF::new(0.0, 0.0, SIDEBAR_W, h - FOOTER_H), theme.sidebar_bg);
         self.fill_rect(RectF::new(0.0, 0.0, w, HEADER_H), theme.header_bg);
         self.fill_rect(RectF::new(0.0, h - FOOTER_H, w, FOOTER_H), theme.footer_bg);
 
-        // Dividers
+        if !theme.is_light {
+            // Crisp top specular glass highlight across the panel header matching the Island.
+            self.fill_round(
+                RectF::new(16.0, 0.9, (w - 32.0).max(40.0), 1.0),
+                0.5,
+                with_alpha(theme.island_highlight, 0.58),
+            );
+        }
+
         self.draw_line(0.0, HEADER_H, w, HEADER_H, theme.divider, 1.0);
         self.draw_line(SIDEBAR_W, HEADER_H, SIDEBAR_W, h - FOOTER_H, theme.divider, 1.0);
         self.draw_line(0.0, h - FOOTER_H, w, h - FOOTER_H, theme.divider, 1.0);
 
-        // Brand mark in header-left
         let bx = 18.0;
         let by = 19.0;
         self.fill_round(RectF::new(bx, by, 10.0, 10.0), 2.5, theme.text_primary);
@@ -778,7 +978,6 @@ impl Renderer {
             theme.text_primary,
         );
 
-        // Search box
         let sr = state.layout.search_rect;
         self.fill_round(sr, 8.0, theme.search_bg);
         let search_border = if !state.search_query.is_empty() || state.hover == HitTarget::SearchBox {
@@ -787,7 +986,6 @@ impl Renderer {
             theme.search_border
         };
         self.stroke_round(sr, 8.0, search_border, 1.2);
-        // Magnifying glass vector
         let mx = sr.x + 16.0;
         let my = sr.y + sr.h * 0.5 - 1.0;
         self.stroke_round(RectF::new(mx - 5.0, my - 5.0, 10.0, 10.0), 5.0, theme.text_muted, 1.4);
@@ -796,7 +994,7 @@ impl Renderer {
         let text_rect = RectF::new(sr.x + 32.0, sr.y, sr.w - 64.0, sr.h);
         if state.search_query.is_empty() {
             self.draw_text(
-                "Type to search apps and tools...",
+                "Search apps, or try = math · > cmd · ? web · t 25m · kill ...",
                 &self.fmt_search,
                 text_rect,
                 theme.text_muted,
@@ -811,7 +1009,6 @@ impl Renderer {
             self.draw_text("×", &self.fmt_btn, clr, theme.text_secondary);
         }
 
-        // Header action buttons (Config, Reload, Close)
         let draw_hbtn = |r: RectF, btn: HeaderButton, is_close: bool| {
             let hovered = state.hover == HitTarget::HeaderBtn(btn);
             if hovered {
@@ -822,7 +1019,7 @@ impl Renderer {
                 );
             }
             let c = if hovered && is_close {
-                rgb(252, 165, 165)
+                theme.text_crit
             } else if hovered {
                 theme.text_primary
             } else {
@@ -832,7 +1029,6 @@ impl Renderer {
             let cy = r.y + r.h * 0.5;
             match btn {
                 HeaderButton::Config => {
-                    // Crisp sliders / config icon
                     self.draw_line(cx - 5.5, cy - 3.5, cx + 5.5, cy - 3.5, c, 1.35);
                     self.draw_line(cx - 5.5, cy + 3.5, cx + 5.5, cy + 3.5, c, 1.35);
                     self.fill_round(RectF::new(cx - 2.5, cy - 5.5, 4.0, 4.0), 2.0, c);
@@ -853,23 +1049,40 @@ impl Renderer {
         draw_hbtn(state.layout.reload_btn, HeaderButton::Reload, false);
         draw_hbtn(state.layout.close_btn, HeaderButton::Close, true);
 
-        // Left navigation rail
+        // Clipped scrollable sidebar navigation rail (prevents overflow with 12+ pages).
+        let sbr = state.layout.sidebar_rect;
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: sbr.x,
+                    top: sbr.y,
+                    right: sbr.right(),
+                    bottom: sbr.bottom(),
+                },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
         let searching = !state.search_query.trim().is_empty();
+        let ssy = state.sidebar_scroll_y;
         for nav in &state.layout.nav_items {
+            let nr = RectF::new(nav.rect.x, nav.rect.y - ssy, nav.rect.w, nav.rect.h);
+            if nr.bottom() < sbr.y || nr.y > sbr.bottom() {
+                continue;
+            }
             let page = &state.pages[nav.page_idx];
             let active = !searching && state.active_page == nav.page_idx;
             let hovered = state.hover == HitTarget::Nav(nav.page_idx);
             let p_accent = parse_hex_color(&page.accent, theme.accent);
 
             if active {
-                self.fill_round(nav.rect, 8.0, with_alpha(p_accent, 0.16));
+                self.fill_round(nr, 8.0, with_alpha(p_accent, if theme.is_light { 0.14 } else { 0.16 }));
                 self.fill_round(
-                    RectF::new(nav.rect.x + 2.0, nav.rect.y + 8.0, 3.0, nav.rect.h - 16.0),
+                    RectF::new(nr.x + 2.0, nr.y + 7.0, 3.0, (nr.h - 14.0).max(8.0)),
                     1.5,
                     p_accent,
                 );
             } else if hovered {
-                self.fill_round(nav.rect, 8.0, theme.nav_hover);
+                self.fill_round(nr, 8.0, theme.nav_hover);
             }
 
             let icon_col = if active {
@@ -879,11 +1092,11 @@ impl Renderer {
             } else {
                 theme.text_secondary
             };
-            self.draw_nav_icon(&page.icon, nav.rect.x + 20.0, nav.rect.y + nav.rect.h * 0.5, icon_col);
+            self.draw_nav_icon(&page.icon, nr.x + 20.0, nr.y + nr.h * 0.5, icon_col);
             self.draw_text(
                 &page.title,
                 &self.fmt_nav,
-                RectF::new(nav.rect.x + 36.0, nav.rect.y, nav.rect.w - 44.0, nav.rect.h),
+                RectF::new(nr.x + 36.0, nr.y, nr.w - 44.0, nr.h),
                 if active {
                     theme.text_primary
                 } else {
@@ -891,8 +1104,20 @@ impl Renderer {
                 },
             );
         }
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+        if state.layout.sidebar_max_scroll > 1.0 {
+            let track = RectF::new(sbr.right() - 5.0, sbr.y + 6.0, 3.0, sbr.h - 12.0);
+            self.fill_round(track, 1.5, theme.scroll_track);
+            let ratio = (sbr.h / state.layout.sidebar_total_h).clamp(0.15, 1.0);
+            let thumb_h = (track.h * ratio).max(24.0);
+            let frac = (state.sidebar_scroll_y / state.layout.sidebar_max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track.y + frac * (track.h - thumb_h);
+            self.fill_round(RectF::new(track.x, thumb_y, track.w, thumb_h), 1.5, theme.scroll_thumb);
+        }
 
-        // Scrollable main content area with axis-aligned clip
+        // Scrollable main content area
         let cr = state.layout.content_rect;
         unsafe {
             self.rt.PushAxisAlignedClip(
@@ -906,13 +1131,13 @@ impl Renderer {
             );
         }
 
-        if state.displayed_items.is_empty() {
+        if state.displayed_items.is_empty() && state.layout.usage_cards.is_empty() {
             let msg = if searching {
-                "No matching apps or tools found."
+                "No matching apps or commands found."
             } else if state.active_page == 0 {
                 "No pinned items yet. Right-click any tile and choose Pin."
             } else {
-                "No items in this page. Edit config.toml to add entries."
+                "No items in this page yet."
             };
             self.draw_text(msg, &self.fmt_empty, cr, theme.text_muted);
         } else {
@@ -921,15 +1146,12 @@ impl Renderer {
                 let draw_br = RectF::new(br.x, cr.y + br.y - sy, br.w, br.h);
                 if draw_br.bottom() >= cr.y && draw_br.y <= cr.bottom() {
                     let banner_col = if let Some(snap) = &state.usage {
-                        let is_ai = state
-                            .pages
-                            .get(state.active_page)
-                            .map(|p| p.id == "tools")
-                            .unwrap_or(false);
+                        let page_id = state.pages.get(state.active_page).map(|p| p.id.as_str()).unwrap_or("");
+                        let is_ai = page_id == "tools" || page_id == "tokengauge";
                         if is_ai && snap.online && snap.critical_count > 0 {
-                            rgb(239, 68, 68)
+                            theme.status_crit
                         } else if is_ai && snap.online && snap.warning_count > 0 {
-                            rgb(245, 158, 11)
+                            theme.status_warn
                         } else {
                             active_page_accent
                         }
@@ -943,7 +1165,7 @@ impl Renderer {
                         1.5,
                         banner_col,
                     );
-                    self.draw_text(
+                    self.draw_text_tnum(
                         text,
                         &self.fmt_card_sub,
                         RectF::new(draw_br.x + 18.0, draw_br.y, draw_br.w - 26.0, draw_br.h),
@@ -954,10 +1176,10 @@ impl Renderer {
             if let (Some(sr), Some(snap)) = (state.layout.usage_fleet_strip, state.usage.as_ref()) {
                 let draw_sr = RectF::new(sr.x, cr.y + sr.y - sy, sr.w, sr.h);
                 if draw_sr.bottom() >= cr.y && draw_sr.y <= cr.bottom() {
-                    self.fill_round(draw_sr, 7.0, with_alpha(rgb(255, 255, 255), 0.035));
+                    self.fill_round(draw_sr, 7.0, theme.nav_hover);
                     self.stroke_round(draw_sr, 7.0, theme.card_border, 1.0);
                     let mut strip_text = format!(
-                        "1H: {}   ·   5H: {}   ·   1D: {}   ·   7D: {}   ·   30D: {}   ·   Basis: {}",
+                        "1H: {}  ·  5H: {}  ·  1D: {}  ·  7D: {}  ·  30D: {}  ·  {}",
                         fmt_tokens(snap.total_1h),
                         fmt_tokens(snap.total_5h),
                         fmt_tokens(snap.total_1d),
@@ -965,12 +1187,17 @@ impl Renderer {
                         fmt_tokens(snap.total_30d),
                         snap.token_basis.to_ascii_uppercase(),
                     );
-                    if snap.critical_count > 0 {
-                        strip_text.push_str(&format!("   ·   {} CRITICAL", snap.critical_count));
-                    } else if snap.warning_count > 0 {
-                        strip_text.push_str(&format!("   ·   {} WARNING", snap.warning_count));
+                    if snap.from_cache_only {
+                        strip_text.push_str("  ·  CACHED");
+                    } else if let Some(age) = fmt_age(snap.captured_at) {
+                        strip_text.push_str(&format!("  ·  {age}"));
                     }
-                    self.draw_text(
+                    if snap.critical_count > 0 {
+                        strip_text.push_str(&format!("  ·  {} CRITICAL", snap.critical_count));
+                    } else if snap.warning_count > 0 {
+                        strip_text.push_str(&format!("  ·  {} WARNING", snap.warning_count));
+                    }
+                    self.draw_text_tnum(
                         &strip_text,
                         &self.fmt_footer,
                         RectF::new(draw_sr.x + 12.0, draw_sr.y, draw_sr.w - 24.0, draw_sr.h),
@@ -985,7 +1212,7 @@ impl Renderer {
                         continue;
                     }
                     if let Some(acc) = snap.accounts.get(uidx) {
-                        self.draw_usage_card(state, &theme, snap, acc, draw_r, uidx);
+                        self.draw_usage_card(state, &theme, snap, acc, draw_r, uidx, now);
                     }
                 }
             }
@@ -1008,8 +1235,9 @@ impl Renderer {
                 active_page_accent
             };
 
-            let cards = state.layout.cards.clone();
-            for cl in cards {
+            // Iterate by index to avoid cloning `state.layout.cards` on every repaint.
+            for ci in 0..state.layout.cards.len() {
+                let cl = &state.layout.cards[ci];
                 let draw_r = RectF::new(cl.rect.x, cr.y + cl.rect.y - sy, cl.rect.w, cl.rect.h);
                 if draw_r.bottom() < cr.y || draw_r.y > cr.bottom() {
                     continue;
@@ -1024,7 +1252,6 @@ impl Renderer {
             self.rt.PopAxisAlignedClip();
         }
 
-        // Scrollbar indicator (only when scrollable)
         if state.layout.max_scroll > 1.0 {
             let track = RectF::new(cr.right() - 8.0, cr.y + 8.0, 4.0, cr.h - 16.0);
             self.fill_round(track, 2.0, theme.scroll_track);
@@ -1035,7 +1262,6 @@ impl Renderer {
             self.fill_round(RectF::new(track.x, thumb_y, track.w, thumb_h), 2.0, theme.scroll_thumb);
         }
 
-        // Footer bar status & quick buttons
         let status = if let Some(err) = &state.status_error {
             err.clone()
         } else {
@@ -1044,19 +1270,24 @@ impl Renderer {
             } else {
                 &state.active_hotkey_label
             };
+            let timer_bit = if state.timer.is_active() {
+                format!("  ·  Timer {}", state.timer.format_mmss())
+            } else {
+                String::new()
+            };
             format!(
-                "{hk}  ·  {} pages  ·  {} apps  ·  Edge: {}  ·  Right-click tile for options",
+                "{hk}  ·  {} pages  ·  {} apps  ·  {}{timer_bit}",
                 state.pages.len(),
                 state.total_apps_count(),
                 state.edge_label(),
             )
         };
-        self.draw_text(
+        self.draw_text_tnum(
             &status,
             &self.fmt_footer,
             RectF::new(16.0, h - FOOTER_H, (w - 330.0).max(120.0), FOOTER_H),
             if state.status_error.is_some() {
-                rgb(252, 165, 165)
+                theme.text_crit
             } else {
                 theme.text_muted
             },
@@ -1100,7 +1331,6 @@ impl Renderer {
 
     pub fn render_edge_button(&mut self, hdc: HDC, px_w: i32, px_h: i32, state: &AppState) {
         if state.config.general.edge_button == EdgePosition::Island {
-            // Island renders via `render_island_layered()` (UpdateLayeredWindow).
             return;
         }
         if !self.ensure_surface(px_w, px_h) {
@@ -1131,19 +1361,17 @@ impl Renderer {
             self.rt.Clear(Some(&bg));
         }
 
-        // Accent bar hugging the screen edge
         let (bar_x, cx) = match state.config.general.edge_button {
             EdgePosition::Left => (0.0, 2.5 + (lw - 2.5) * 0.5),
             _ => (lw - 2.5, (lw - 2.5) * 0.5),
         };
         let bar_col = if state.edge_hovered || state.panel_visible {
-            rgb(124, 92, 255)
+            theme.accent
         } else {
             theme.edge_border
         };
         self.fill_round(RectF::new(bar_x, 14.0, 2.5, (lh - 28.0).max(16.0)), 1.25, bar_col);
 
-        // Centered 2x2 micro-grid indicator dots inside the free edge area
         let cy = lh * 0.5;
         let dot_col = if state.edge_hovered || state.panel_visible {
             theme.text_primary
@@ -1154,11 +1382,8 @@ impl Renderer {
         self.fill_round(RectF::new(cx + 0.6, cy - 8.5, 3.0, 3.0), 0.9, rgb(124, 92, 255));
         self.fill_round(RectF::new(cx - 3.6, cy - 4.3, 3.0, 3.0), 0.9, theme.accent);
         self.fill_round(RectF::new(cx + 0.6, cy - 4.3, 3.0, 3.0), 0.9, dot_col);
-        // Subtle grip pips below
         self.fill_round(RectF::new(cx - 1.3, cy + 4.5, 2.6, 2.6), 1.3, with_alpha(dot_col, 0.55));
         self.fill_round(RectF::new(cx - 1.3, cy + 9.8, 2.6, 2.6), 1.3, with_alpha(dot_col, 0.4));
-
-        // Thin outer frame
         self.stroke_round(RectF::new(0.5, 0.5, lw - 1.0, lh - 1.0), 4.0, with_alpha(bar_col, 0.35), 1.0);
 
         unsafe {
@@ -1183,7 +1408,7 @@ impl Renderer {
                 ..Default::default()
             };
             let rt = self.d2d_factory.CreateDCRenderTarget(&props).ok()?;
-            // Grayscale AA avoids ClearType alpha-fringing on transparent layered windows.
+            // Grayscale AA prevents ClearType alpha-fringing on transparent layered windows.
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&rgb(255, 255, 255), None).ok()?;
             self.island_rt = Some((rt.clone(), brush.clone()));
@@ -1191,7 +1416,7 @@ impl Renderer {
         }
     }
 
-    /// Separate tiny DIB surface for the layered Dynamic Island so it never thrashes the Panel surface.
+    /// Single persistent max-size DIB surface for the morphing Island (eliminates per-frame DIB reallocations).
     fn ensure_island_surface(&mut self, w: i32, h: i32) -> bool {
         if w <= 0 || h <= 0 {
             return false;
@@ -1234,7 +1459,8 @@ impl Renderer {
         }
     }
 
-    /// Renders the Dynamic Island capsule using `UpdateLayeredWindow` for smooth per-pixel AA corners.
+    /// Renders the Dynamic Island capsule or flush Notch Dock using `UpdateLayeredWindow`.
+    /// When animating, draws a morphing pill centered inside the fixed backing DIB.
     pub fn render_island_layered(
         &mut self,
         hwnd: HWND,
@@ -1243,6 +1469,8 @@ impl Renderer {
         px_w: i32,
         px_h: i32,
         state: &AppState,
+        pill_lw: f32,
+        pill_lh: f32,
     ) {
         if !self.ensure_island_surface(px_w, px_h) {
             return;
@@ -1252,12 +1480,25 @@ impl Renderer {
         };
         let scale = state.edge_dpi_scale.max(0.5);
         let lw = px_w as f32 / scale;
-        let lh = px_h as f32 / scale;
-        let pad = 3.0f32; // tight transparent margin for soft drop shadow + smooth AA rim
-        let pill = RectF::new(pad, 2.0, (lw - pad * 2.0).max(40.0), (lh - 7.0).max(18.0));
+        let is_notch = state.config.general.island_style == "notch";
+        let use_rings = state.config.general.island_indicator == "rings";
+        let theme = Theme::from_name(&state.config.general.theme);
+
+        let pad_x = 3.0f32;
+        let top_y = if is_notch { 0.0 } else { 2.0 };
+        let w_inner = (pill_lw - pad_x * 2.0).max(44.0).min((lw - pad_x * 2.0).max(44.0));
+        let h_inner = (pill_lh - if is_notch { 5.0 } else { 7.0 }).max(18.0);
+        let pill_x = ((lw - w_inner) * 0.5).max(pad_x);
+        let pill = RectF::new(pill_x, top_y, w_inner, h_inner);
+
+        let morph = state.island_morph.clamp(0.0, 1.0);
         let hovered = state.edge_hovered;
         let open = state.panel_visible;
-        let rad = if hovered && !open { 18.0 } else { pill.h * 0.5 };
+        let rad = if is_notch {
+            11.0 + morph * 5.0
+        } else {
+            (pill.h * 0.5).min(18.0)
+        };
 
         let (pills, worst) = state
             .usage
@@ -1265,75 +1506,8 @@ impl Renderer {
             .filter(|s| s.online)
             .map(island_pills)
             .unwrap_or_else(|| (Vec::new(), BarKind::Share));
-        let age_label = state
-            .usage
-            .as_ref()
-            .and_then(|s| fmt_age(s.captured_at));
-
-        let status_col = |kind: BarKind| match kind {
-            BarKind::Critical => rgb(239, 68, 68),
-            BarKind::Warning => rgb(245, 158, 11),
-            BarKind::Ok => rgb(34, 197, 94),
-            BarKind::Share => rgb(100, 116, 139),
-        };
-        let beacon = status_col(worst);
-
-        let fill_rr = |r: RectF, rd: f32, c: D2D1_COLOR_F| unsafe {
-            brush.SetColor(&c);
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: r.x,
-                        top: r.y,
-                        right: r.right(),
-                        bottom: r.bottom(),
-                    },
-                    radiusX: rd,
-                    radiusY: rd,
-                },
-                &brush,
-            );
-        };
-        let stroke_rr = |r: RectF, rd: f32, c: D2D1_COLOR_F, w: f32| unsafe {
-            brush.SetColor(&c);
-            rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: r.x,
-                        top: r.y,
-                        right: r.right(),
-                        bottom: r.bottom(),
-                    },
-                    radiusX: rd,
-                    radiusY: rd,
-                },
-                &brush,
-                w,
-                None,
-            );
-        };
-        let draw_txt = |text: &str, fmt: &IDWriteTextFormat, r: RectF, c: D2D1_COLOR_F| {
-            if text.is_empty() {
-                return;
-            }
-            let hs = HSTRING::from(text);
-            unsafe {
-                brush.SetColor(&c);
-                rt.DrawText(
-                    hs.as_wide(),
-                    fmt,
-                    &D2D_RECT_F {
-                        left: r.x,
-                        top: r.y,
-                        right: r.right(),
-                        bottom: r.bottom(),
-                    },
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-        };
+        let age_label = state.usage.as_ref().and_then(|s| fmt_age(s.captured_at));
+        let beacon = bar_color(&theme, worst);
 
         unsafe {
             let bind_rect = RECT {
@@ -1350,86 +1524,119 @@ impl Renderer {
             rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
         }
 
-        // Soft layered shadow underneath the capsule.
-        fill_rr(
-            RectF::new(pill.x - 1.5, pill.y + 2.5, pill.w + 3.0, pill.h + 2.0),
-            rad + 1.5,
-            rgba(0, 0, 0, 0.30),
-        );
-        fill_rr(
-            RectF::new(pill.x, pill.y + 1.5, pill.w, pill.h + 0.5),
-            rad,
-            rgba(0, 0, 0, 0.25),
-        );
-
-        // Obsidian capsule body
-        let obsidian = if open {
-            rgba(12, 14, 20, 0.98)
-        } else if hovered {
-            rgba(10, 11, 16, 0.98)
+        // Layered soft drop shadow
+        let shadow_alpha = if theme.is_light { 0.16 } else { 0.30 };
+        if is_notch {
+            self.fill_notch_shape(
+                &rt,
+                &brush,
+                RectF::new(pill.x - 1.5, pill.y, pill.w + 3.0, pill.h + 3.5),
+                rad + 1.0,
+                rgba(0, 0, 0, shadow_alpha),
+                None,
+            );
         } else {
-            rgba(7, 8, 11, 0.96)
-        };
-        fill_rr(pill, rad, obsidian);
+            fill_rr(
+                &rt,
+                &brush,
+                RectF::new(pill.x - 1.5, pill.y + 2.5, pill.w + 3.0, pill.h + 2.0),
+                rad + 1.5,
+                rgba(0, 0, 0, shadow_alpha),
+            );
+            fill_rr(
+                &rt,
+                &brush,
+                RectF::new(pill.x, pill.y + 1.5, pill.w, pill.h + 0.5),
+                rad,
+                rgba(0, 0, 0, shadow_alpha * 0.8),
+            );
+        }
 
+        let body_col = if open {
+            theme.island_bg_open
+        } else if hovered || morph > 0.05 {
+            theme.island_bg_hover
+        } else {
+            theme.island_bg
+        };
         let rim = if open {
             with_alpha(rgb(124, 92, 255), 0.78)
-        } else if hovered && worst >= BarKind::Warning {
+        } else if state.timer.is_active() {
+            with_alpha(theme.status_warn, 0.72)
+        } else if (hovered || morph > 0.5) && worst >= BarKind::Warning {
             with_alpha(beacon, 0.75)
-        } else if hovered {
-            rgba(255, 255, 255, 0.26)
+        } else if hovered || morph > 0.5 {
+            theme.island_rim_hover
         } else if worst == BarKind::Critical {
-            with_alpha(rgb(239, 68, 68), 0.62)
+            with_alpha(theme.status_crit, 0.65)
         } else {
-            rgba(255, 255, 255, 0.16)
+            theme.island_rim
         };
-        stroke_rr(pill, rad, rim, 1.15);
 
-        // Left LaunchDeck 2x2 glyph (compact 8x8 when idle/open, 10x10 when expanded)
-        let expanded = hovered && !open && !pills.is_empty();
-        let gx = pill.x + if expanded { 14.0 } else { 8.0 };
-        let g_sq = if expanded { 4.3 } else { 3.5 };
-        let g_gap = if expanded { 5.6 } else { 4.5 };
+        if is_notch {
+            self.fill_notch_shape(&rt, &brush, pill, rad, body_col, Some((rim, 1.15)));
+        } else {
+            fill_rr(&rt, &brush, pill, rad, body_col);
+            stroke_rr(&rt, &brush, pill, rad, rim, 1.15);
+            // 1 px top specular glass highlight
+            let hl_pad = rad.min(pill.w * 0.35);
+            if pill.w > hl_pad * 2.0 + 6.0 {
+                fill_rr(
+                    &rt,
+                    &brush,
+                    RectF::new(pill.x + hl_pad, pill.y + 1.1, pill.w - hl_pad * 2.0, 1.0),
+                    0.5,
+                    theme.island_highlight,
+                );
+            }
+        }
+
+        let expanded_view = !open && !pills.is_empty() && morph >= 0.68;
+        let show_compact = !open && morph < 0.35;
+
+        let gx = pill.x + if expanded_view { 14.0 } else { 8.0 };
+        let g_sq = if expanded_view { 4.3 } else { 3.5 };
+        let g_gap = if expanded_view { 5.6 } else { 4.5 };
         let g_tot = g_gap + g_sq;
-        let gy = if expanded { pill.y + 11.0 } else { pill.y + (pill.h - g_tot) * 0.5 };
-        let g_rad = if expanded { 1.1 } else { 0.9 };
-        fill_rr(RectF::new(gx, gy, g_sq, g_sq), g_rad, rgb(243, 245, 250));
-        fill_rr(RectF::new(gx + g_gap, gy, g_sq, g_sq), g_rad, rgb(124, 92, 255));
-        fill_rr(RectF::new(gx, gy + g_gap, g_sq, g_sq), g_rad, rgb(96, 165, 250));
-        fill_rr(RectF::new(gx + g_gap, gy + g_gap, g_sq, g_sq), g_rad, rgb(243, 245, 250));
+        let gy = if expanded_view {
+            pill.y + 11.0
+        } else {
+            pill.y + (pill.h - g_tot) * 0.5
+        };
+        let g_rad = if expanded_view { 1.1 } else { 0.9 };
+        let glyph_white = if theme.is_light { rgb(30, 41, 59) } else { rgb(243, 245, 250) };
+        fill_rr(&rt, &brush, RectF::new(gx, gy, g_sq, g_sq), g_rad, glyph_white);
+        fill_rr(&rt, &brush, RectF::new(gx + g_gap, gy, g_sq, g_sq), g_rad, rgb(124, 92, 255));
+        fill_rr(&rt, &brush, RectF::new(gx, gy + g_gap, g_sq, g_sq), g_rad, rgb(96, 165, 250));
+        fill_rr(&rt, &brush, RectF::new(gx + g_gap, gy + g_gap, g_sq, g_sq), g_rad, glyph_white);
 
-        if pills.is_empty() {
+        if pills.is_empty() && !state.timer.is_active() {
             let content_x = gx + 17.0;
-            let content_w = (pill.right() - 12.0 - content_x).max(40.0);
-            let label = if state.usage_loading {
-                "Reading…".to_string()
-            } else if open {
-                "LaunchDeck".to_string()
-            } else {
-                "LaunchDeck".to_string()
-            };
-            draw_txt(
-                &label,
+            let content_w = (pill.right() - 12.0 - content_x).max(30.0);
+            let label = if state.usage_loading { "Reading…" } else { "LaunchDeck" };
+            self.draw_text_on(
+                &rt,
+                &brush,
+                label,
                 &self.fmt_pill,
                 RectF::new(content_x, pill.y, content_w, pill.h),
-                rgb(218, 224, 238),
+                theme.island_text,
+                false,
             );
-        } else if expanded {
-            // Expanded hover peek: Row 1 = CL & CX (wide); Row 2 = A1, A2, A3, A4 (4 Antigravity accounts).
+        } else if expanded_view {
             let inner_x = pill.x + 14.0;
             let inner_w = (pill.w - 28.0).max(120.0);
 
             let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
-            let ag_pills: Vec<_> = pills.iter().filter(|p| p.0.starts_with('A')).collect();
+            let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
 
-            // Row 1: header glyph is on left, so offset CL/CX neatly beside it.
             let r1_x = gx + 18.0;
             let r1_w = (pill.right() - 14.0 - r1_x).max(100.0);
             if !top_pills.is_empty() {
                 let gap = 12.0;
                 let cw = (r1_w - gap * (top_pills.len() as f32 - 1.0)) / (top_pills.len() as f32);
                 for (i, (short, tag, val, frac, kind)) in top_pills.iter().enumerate() {
-                    let col = status_col(*kind);
+                    let col = bar_color(&theme, *kind);
                     let cx = r1_x + (i as f32) * (cw + gap);
                     let text = if tag.is_empty() {
                         format!("{short} {val}")
@@ -1437,100 +1644,145 @@ impl Renderer {
                         format!("{short} {tag} {val}")
                     };
                     let fg = match kind {
-                        BarKind::Critical => rgb(252, 165, 165),
-                        BarKind::Warning => rgb(253, 224, 71),
-                        BarKind::Ok => rgb(232, 236, 246),
-                        BarKind::Share => rgb(156, 163, 175),
+                        BarKind::Critical => theme.text_crit,
+                        BarKind::Warning => theme.text_warn,
+                        BarKind::Ok => theme.island_text,
+                        BarKind::Share => theme.island_muted,
                     };
-                    draw_txt(&text, &self.fmt_pill, RectF::new(cx, pill.y + 6.0, cw, 13.0), fg);
+                    self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, pill.y + 6.0, cw, 13.0), fg, true);
                     let by = pill.y + 21.0;
-                    fill_rr(RectF::new(cx, by, cw, 3.5), 1.75, rgba(255, 255, 255, 0.14));
+                    fill_rr(&rt, &brush, RectF::new(cx, by, cw, 3.5), 1.75, theme.track_bg);
                     if *frac > 0.005 {
-                        fill_rr(RectF::new(cx, by, (cw * *frac).max(3.5), 3.5), 1.75, col);
+                        fill_rr(&rt, &brush, RectF::new(cx, by, (cw * *frac).max(3.5), 3.5), 1.75, col);
                     }
                 }
             }
 
-            // Subtle horizontal divider between primary providers and Antigravity 1–4.
-            fill_rr(
-                RectF::new(inner_x, pill.y + 31.0, inner_w, 1.0),
-                0.5,
-                rgba(255, 255, 255, 0.09),
-            );
+            fill_rr(&rt, &brush, RectF::new(inner_x, pill.y + 31.0, inner_w, 1.0), 0.5, theme.divider);
 
-            // Row 2: A1, A2, A3, A4
             if !ag_pills.is_empty() {
                 let gap = 8.0;
                 let n = ag_pills.len() as f32;
                 let cw = (inner_w - gap * (n - 1.0)) / n;
                 for (i, (short, _tag, val, frac, kind)) in ag_pills.iter().enumerate() {
-                    let col = status_col(*kind);
+                    let col = bar_color(&theme, *kind);
                     let cx = inner_x + (i as f32) * (cw + gap);
                     let text = format!("{short} {val}");
                     let fg = match kind {
-                        BarKind::Critical => rgb(252, 165, 165),
-                        BarKind::Warning => rgb(253, 224, 71),
-                        BarKind::Ok => rgb(167, 243, 208),
-                        BarKind::Share => rgb(148, 163, 184),
+                        BarKind::Critical => theme.text_crit,
+                        BarKind::Warning => theme.text_warn,
+                        BarKind::Ok => theme.text_ok,
+                        BarKind::Share => theme.island_muted,
                     };
-                    draw_txt(&text, &self.fmt_pill, RectF::new(cx, pill.y + 37.0, cw, 13.0), fg);
+                    self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, pill.y + 37.0, cw, 13.0), fg, true);
                     let by = pill.y + 52.0;
-                    fill_rr(RectF::new(cx + 1.0, by, cw - 2.0, 3.5), 1.75, rgba(255, 255, 255, 0.14));
+                    fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, cw - 2.0, 3.5), 1.75, theme.track_bg);
                     if *frac > 0.005 {
-                        fill_rr(RectF::new(cx + 1.0, by, ((cw - 2.0) * *frac).max(3.5), 3.5), 1.75, col);
+                        fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, ((cw - 2.0) * *frac).max(3.5), 3.5), 1.75, col);
                     }
                 }
             }
 
-            let footer_note = if state.usage_loading {
-                "Updating limits · click to open".to_string()
+            let mut footer_parts = Vec::new();
+            if state.timer.is_active() {
+                footer_parts.push(format!("Timer {}", state.timer.format_mmss()));
+            }
+            if !state.shelf.items.is_empty() {
+                footer_parts.push(format!("Shelf: {}", state.shelf.items.len()));
+            }
+            if state.usage_loading {
+                footer_parts.push("Updating…".to_string());
             } else if let Some(age) = age_label {
-                format!("Updated {age} · click to open")
-            } else {
-                "Click to open LaunchDeck".to_string()
-            };
-            draw_txt(
-                &footer_note,
+                footer_parts.push(format!("Updated {age}"));
+            }
+            footer_parts.push("Click to open".to_string());
+            self.draw_text_on(
+                &rt,
+                &brush,
+                &footer_parts.join(" · "),
                 &self.fmt_pill,
                 RectF::new(inner_x, pill.bottom() - 16.0, inner_w, 12.0),
-                rgb(148, 163, 184),
+                theme.island_muted,
+                true,
             );
-        } else {
-            // Ultra-tiny 74x28 Dynamic Island: glyph + 6 tight status LEDs (CL, CX | A1..A4).
+        } else if show_compact || open {
             let mid_y = pill.y + pill.h * 0.5;
             let mut x_cur = gx + g_tot + 3.0;
-            let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
-            let ag_pills: Vec<_> = pills.iter().filter(|p| p.0.starts_with('A')).collect();
-            let avail_dots = (top_pills.len() + ag_pills.len()).max(1);
-            let sep_w = if !top_pills.is_empty() && !ag_pills.is_empty() { 4.0 } else { 0.0 };
-            let avail_w = (pill.right() - 7.0 - x_cur - sep_w).max(20.0);
-            let step = (avail_w / avail_dots as f32).min(6.4);
-            let dot_sz = 4.2f32;
+            if state.timer.is_active() {
+                let cx = x_cur + 5.5;
+                self.draw_ring(
+                    &rt,
+                    &brush,
+                    cx,
+                    mid_y,
+                    4.6,
+                    state.timer.progress(),
+                    theme.track_bg,
+                    theme.status_warn,
+                    1.5,
+                );
+                let txt = state.timer.format_mmss();
+                let tw = (pill.right() - 7.0 - (cx + 7.0)).max(24.0);
+                self.draw_text_on(
+                    &rt,
+                    &brush,
+                    &txt,
+                    &self.fmt_pill,
+                    RectF::new(cx + 7.0, pill.y, tw, pill.h),
+                    theme.text_warn,
+                    true,
+                );
+            } else {
+                let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
+                let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
+                let avail_dots = (top_pills.len() + ag_pills.len()).max(1);
+                let sep_w = if !top_pills.is_empty() && !ag_pills.is_empty() { 4.0 } else { 0.0 };
+                let avail_w = (pill.right() - 7.0 - x_cur - sep_w).max(20.0);
+                let step = (avail_w / avail_dots as f32).min(if use_rings { 8.4 } else { 6.4 });
+                let dot_sz = 4.2f32;
 
-            let draw_dot = |cx: f32, kind: BarKind| {
-                let col = status_col(kind);
-                let dy = mid_y - dot_sz * 0.5;
-                if kind >= BarKind::Warning {
-                    fill_rr(
-                        RectF::new(cx - 1.2, dy - 1.2, dot_sz + 2.4, dot_sz + 2.4),
-                        (dot_sz + 2.4) * 0.5,
-                        with_alpha(col, 0.30),
-                    );
+                let draw_ind = |cx_left: f32, frac: f32, kind: BarKind| {
+                    let col = bar_color(&theme, kind);
+                    if use_rings {
+                        self.draw_ring(
+                            &rt,
+                            &brush,
+                            cx_left + step * 0.5,
+                            mid_y,
+                            3.0,
+                            if kind == BarKind::Share { 0.25 } else { frac },
+                            theme.track_bg,
+                            col,
+                            1.35,
+                        );
+                    } else {
+                        let dx = cx_left + (step - dot_sz) * 0.5;
+                        let dy = mid_y - dot_sz * 0.5;
+                        if kind >= BarKind::Warning {
+                            fill_rr(
+                                &rt,
+                                &brush,
+                                RectF::new(dx - 1.2, dy - 1.2, dot_sz + 2.4, dot_sz + 2.4),
+                                (dot_sz + 2.4) * 0.5,
+                                with_alpha(col, 0.30),
+                            );
+                        }
+                        fill_rr(&rt, &brush, RectF::new(dx, dy, dot_sz, dot_sz), dot_sz * 0.5, col);
+                    }
+                };
+
+                for p in &top_pills {
+                    draw_ind(x_cur, p.3, p.4);
+                    x_cur += step;
                 }
-                fill_rr(RectF::new(cx, dy, dot_sz, dot_sz), dot_sz * 0.5, col);
-            };
-
-            for p in &top_pills {
-                draw_dot(x_cur + (step - dot_sz) * 0.5, p.4);
-                x_cur += step;
-            }
-            if !top_pills.is_empty() && !ag_pills.is_empty() {
-                fill_rr(RectF::new(x_cur + 1.5, mid_y - 3.0, 0.9, 6.0), 0.45, rgba(255, 255, 255, 0.16));
-                x_cur += sep_w;
-            }
-            for p in &ag_pills {
-                draw_dot(x_cur + (step - dot_sz) * 0.5, p.4);
-                x_cur += step;
+                if !top_pills.is_empty() && !ag_pills.is_empty() {
+                    fill_rr(&rt, &brush, RectF::new(x_cur + 1.5, mid_y - 3.0, 0.9, 6.0), 0.45, theme.divider);
+                    x_cur += sep_w;
+                }
+                for p in &ag_pills {
+                    draw_ind(x_cur, p.3, p.4);
+                    x_cur += step;
+                }
             }
         }
 

@@ -3,7 +3,6 @@ use std::collections::HashMap;
 
 pub enum Json {
     Null,
-    #[allow(dead_code)]
     Bool(bool),
     Num(f64),
     Str(String),
@@ -44,6 +43,10 @@ pub fn parse_json(input: &str) -> Option<Json> {
         i: 0,
     };
     let v = p.value(0)?;
+    p.ws();
+    if p.i != p.b.len() {
+        return None;
+    }
     Some(v)
 }
 
@@ -175,7 +178,20 @@ impl<'a> Parser<'a> {
                     let hex = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
                     let code = u32::from_str_radix(hex, 16).ok()?;
                     self.i += 4;
-                    if let Some(c) = char::from_u32(code) {
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // Decode UTF-16 surrogate pair.
+                        if self.b.get(self.i..self.i + 2) == Some(b"\\u") {
+                            let lo_hex = std::str::from_utf8(self.b.get(self.i + 2..self.i + 6)?).ok()?;
+                            let lo = u32::from_str_radix(lo_hex, 16).ok()?;
+                            if (0xDC00..=0xDFFF).contains(&lo) {
+                                self.i += 6;
+                                let scalar = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);
+                                if let Some(c) = char::from_u32(scalar) {
+                                    out.push(c);
+                                }
+                            }
+                        }
+                    } else if let Some(c) = char::from_u32(code) {
                         out.push(c);
                     }
                 }

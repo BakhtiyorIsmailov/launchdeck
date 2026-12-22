@@ -21,6 +21,50 @@ pub struct Config {
     pub pages: Vec<PageConfig>,
     #[serde(default)]
     pub monitor: MonitorConfig,
+    /// Items pinned from auto-scanned All Apps (stored cleanly without mutating user pages).
+    #[serde(default)]
+    pub pinned_extras: Vec<ItemConfig>,
+}
+
+/// Queries Windows local UTC offset in hours (falls back to 0.0 if unavailable).
+pub fn system_utc_offset_hours() -> f64 {
+    #[repr(C)]
+    struct SystemTimeWin {
+        _fields: [u16; 8],
+    }
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTimeWin,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTimeWin,
+        daylight_bias: i32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTimeZoneInformation(lp_tz: *mut TimeZoneInformation) -> u32;
+    }
+    unsafe {
+        let mut tzi = std::mem::zeroed::<TimeZoneInformation>();
+        let id = GetTimeZoneInformation(&mut tzi);
+        let extra = match id {
+            2 => tzi.daylight_bias,
+            1 => tzi.standard_bias,
+            _ => 0,
+        };
+        // Bias = UTC - local (in minutes), so local offset = -(bias + extra) / 60.
+        -((tzi.bias + extra) as f64) / 60.0
+    }
+}
+
+/// Shared UTF-16 NUL-terminated string helper for Win32 calls.
+pub fn wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// What the built-in usage and limit monitor reads.
@@ -37,7 +81,7 @@ pub struct MonitorConfig {
 impl Default for MonitorConfig {
     fn default() -> Self {
         Self {
-            utc_offset_hours: 5.0,
+            utc_offset_hours: system_utc_offset_hours(),
             warning_pct: 75.0,
             critical_pct: 90.0,
             token_basis: "total".into(),
@@ -56,6 +100,10 @@ pub struct MonitorAccount {
     pub path: String,
     /// Path to agy.exe, if not in the default place.
     pub cli: String,
+    /// Optional short pill label for the Dynamic Island (e.g. "CL", "CX", "A1").
+    pub short: String,
+    /// Optional launcher item names associated with this account (Desktop app first, CLI second).
+    pub match_items: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,6 +123,22 @@ pub struct GeneralConfig {
     pub hide_missing: bool,
     pub scan_start_menu: bool,
     pub show_all_apps_page: bool,
+    /// "pill" (floating rounded capsule) or "notch" (flush y=0 top dock with flat upper corners).
+    pub island_style: String,
+    /// "dots" (4.2 px status LEDs) or "rings" (circular micro progress arcs).
+    pub island_indicator: String,
+    /// "primary", "cursor", or "index:N" (0-based monitor index).
+    pub island_monitor: String,
+    /// Expand/collapse animation duration in milliseconds (0 = instant).
+    pub island_anim_ms: u32,
+    /// Hover-out grace delay before retracting the Island.
+    pub hover_leave_ms: u32,
+    /// Opt-in memory-only clipboard history (skips password-manager entries).
+    pub clipboard_history: bool,
+    /// Opt-in SetProcessWorkingSetSize trim when the panel hides.
+    pub trim_ram_on_hide: bool,
+    /// Opt-in native shell:AppsFolder UWP app indexing.
+    pub scan_uwp_apps: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +220,14 @@ impl Default for GeneralConfig {
             hide_missing: false,
             scan_start_menu: true,
             show_all_apps_page: true,
+            island_style: "pill".to_string(),
+            island_indicator: "dots".to_string(),
+            island_monitor: "primary".to_string(),
+            island_anim_ms: 180,
+            hover_leave_ms: 180,
+            clipboard_history: false,
+            trim_ram_on_hide: true,
+            scan_uwp_apps: false,
         }
     }
 }
@@ -166,6 +238,7 @@ impl Default for Config {
             general: GeneralConfig::default(),
             pages: Vec::new(),
             monitor: MonitorConfig::default(),
+            pinned_extras: Vec::new(),
         }
     }
 }
@@ -267,11 +340,7 @@ pub fn resolve_config_path() -> PathBuf {
         }
     }
     if let Ok(appdata) = env::var("APPDATA") {
-        let p = PathBuf::from(appdata).join("LaunchDeck").join("config.toml");
-        if p.exists() {
-            return p;
-        }
-        return p;
+        return PathBuf::from(appdata).join("LaunchDeck").join("config.toml");
     }
     env::current_exe()
         .ok()
@@ -292,8 +361,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         f.write_all(bytes).map_err(|e| format!("write tmp failed: {e}"))?;
         f.sync_all().map_err(|e| format!("sync tmp failed: {e}"))?;
     }
-    let src: Vec<u16> = OsStr::new(&tmp).encode_wide().chain(std::iter::once(0)).collect();
-    let dst: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+    let src = wide_null(&tmp.to_string_lossy());
+    let dst = wide_null(&path.to_string_lossy());
     let mut moved = Err(());
     for attempt in 0..4 {
         let res = unsafe {
@@ -322,34 +391,31 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Loads config from `path`, returning the effective writable path (falling back to `%APPDATA%`
-/// if `path` does not exist and its directory is read-only).
+/// if `path` cannot be created or is located in a read-only directory).
 pub fn load_or_create_config_path(path: PathBuf) -> (PathBuf, Config, Option<String>) {
     if !path.exists() {
         if atomic_write(&path, DEFAULT_CONFIG_TOML.as_bytes()).is_err() {
-            // Fallback to %APPDATA%\LaunchDeck\config.toml if exe_dir is read-only.
             if let Ok(appdata) = env::var("APPDATA") {
                 let alt = PathBuf::from(appdata).join("LaunchDeck").join("config.toml");
-                if atomic_write(&alt, DEFAULT_CONFIG_TOML.as_bytes()).is_ok() {
-                    return (alt, built_in_default_config(), None);
+                if !alt.exists() {
+                    let _ = atomic_write(&alt, DEFAULT_CONFIG_TOML.as_bytes());
                 }
+                let (cfg, err) = read_existing_config(&alt);
+                return (alt, cfg, err);
             }
         }
         return (path, built_in_default_config(), None);
     }
-    let (cfg, err) = load_or_create_config(&path);
+    let (cfg, err) = read_existing_config(&path);
     (path, cfg, err)
 }
 
 pub fn load_or_create_config(path: &Path) -> (Config, Option<String>) {
-    if !path.exists() {
-        if atomic_write(path, DEFAULT_CONFIG_TOML.as_bytes()).is_err() {
-            if let Ok(appdata) = env::var("APPDATA") {
-                let alt = PathBuf::from(appdata).join("LaunchDeck").join("config.toml");
-                let _ = atomic_write(&alt, DEFAULT_CONFIG_TOML.as_bytes());
-            }
-        }
-        return (built_in_default_config(), None);
-    }
+    let (_, cfg, err) = load_or_create_config_path(path.to_path_buf());
+    (cfg, err)
+}
+
+fn read_existing_config(path: &Path) -> (Config, Option<String>) {
     match fs::read_to_string(path) {
         Ok(raw) => match toml::from_str::<Config>(&raw) {
             Ok(mut cfg) => {
@@ -393,18 +459,41 @@ fn sanitize_config(cfg: &mut Config) {
     cfg.general.panel_width = cfg.general.panel_width.clamp(680.0, 1440.0);
     cfg.general.panel_height = cfg.general.panel_height.clamp(440.0, 960.0);
     cfg.general.columns = cfg.general.columns.clamp(2, 5);
+    cfg.general.island_anim_ms = cfg.general.island_anim_ms.min(400);
+    cfg.general.hover_leave_ms = cfg.general.hover_leave_ms.min(1000);
+    let style = cfg.general.island_style.trim().to_ascii_lowercase();
+    cfg.general.island_style = if style == "notch" { "notch".to_string() } else { "pill".to_string() };
+    let ind = cfg.general.island_indicator.trim().to_ascii_lowercase();
+    cfg.general.island_indicator = if ind == "rings" { "rings".to_string() } else { "dots".to_string() };
+    let mon = cfg.general.island_monitor.trim().to_ascii_lowercase();
+    cfg.general.island_monitor = if mon == "cursor" || mon.starts_with("index:") {
+        mon
+    } else {
+        "primary".to_string()
+    };
+    cfg.general.theme = cfg.general.theme.trim().to_ascii_lowercase();
+    cfg.monitor.warning_pct = if cfg.monitor.warning_pct.is_finite() {
+        cfg.monitor.warning_pct.clamp(0.0, 100.0)
+    } else {
+        75.0
+    };
+    cfg.monitor.critical_pct = if cfg.monitor.critical_pct.is_finite() {
+        cfg.monitor.critical_pct.clamp(cfg.monitor.warning_pct, 100.0)
+    } else {
+        90.0_f64.max(cfg.monitor.warning_pct)
+    };
     let anchor = cfg.general.panel_anchor.trim().to_ascii_lowercase();
     let valid_anchor = matches!(
         anchor.as_str(),
         "top-center" | "island" | "top-left" | "top-right" | "bottom-left" | "bottom-right" | "center" | "edge"
     );
-    if !valid_anchor {
-        cfg.general.panel_anchor = if cfg.general.edge_button == EdgePosition::Island {
-            "top-center".to_string()
-        } else {
-            "top-left".to_string()
-        };
-    }
+    cfg.general.panel_anchor = if valid_anchor {
+        anchor
+    } else if cfg.general.edge_button == EdgePosition::Island {
+        "top-center".to_string()
+    } else {
+        "top-left".to_string()
+    };
 }
 
 pub fn item_exists(item: &ItemConfig) -> bool {
@@ -438,32 +527,41 @@ fn uwp_exists(target: &str) -> bool {
         .map_or(true, |d| Path::new(&d).join("Packages").join(family).is_dir())
 }
 
-pub fn which_exists(cmd: &str) -> bool {
+pub fn resolve_in_path(cmd: &str) -> Option<String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
-    let path_var = env::var_os("PATH").unwrap_or_default();
+    let path_var = env::var_os("PATH")?;
     let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.PS1".to_string());
     let has_ext = Path::new(trimmed).extension().is_some();
     for dir in env::split_paths(&path_var) {
         if has_ext {
-            if dir.join(trimmed).is_file() {
-                return true;
+            let cand = dir.join(trimmed);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
             }
         } else {
             for ext in pathext.split(';') {
                 let ext = ext.trim();
-                if !ext.is_empty() && dir.join(format!("{trimmed}{ext}")).is_file() {
-                    return true;
+                if !ext.is_empty() {
+                    let cand = dir.join(format!("{trimmed}{ext}"));
+                    if cand.is_file() {
+                        return Some(cand.to_string_lossy().to_string());
+                    }
                 }
             }
-            if dir.join(trimmed).is_file() {
-                return true;
+            let cand = dir.join(trimmed);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
             }
         }
     }
-    false
+    None
+}
+
+pub fn which_exists(cmd: &str) -> bool {
+    resolve_in_path(cmd).is_some()
 }
 
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../config.default.toml");

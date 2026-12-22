@@ -1,11 +1,9 @@
-use crate::config::{expand_env, which_exists, ItemConfig, ItemKind};
+use crate::config::{expand_env, resolve_in_path, which_exists, wide_null, ItemConfig, ItemKind};
 use std::env;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -14,13 +12,6 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
-
-fn wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
 
 fn shell_exec(hwnd: HWND, verb: &str, file: &str, args: &str, workdir: &str) -> Result<(), String> {
     shell_exec_show(hwnd, verb, file, args, workdir, SW_SHOWNORMAL)
@@ -112,11 +103,11 @@ pub fn launch_item(hwnd: HWND, item: &ItemConfig, terminal_pref: &str) -> Result
         }
         ItemKind::App => {
             let t_low = target.to_ascii_lowercase();
-            let a_low = args.to_ascii_lowercase();
-            // Hide helper wrapper consoles (`cmd /C ...` and `powershell -WindowStyle Hidden ...`).
-            let hide_wrapper = (t_low.ends_with("cmd.exe") && (a_low.contains("/c ") || a_low.starts_with("/c")))
+            let a_norm: String = args.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            // Hide helper wrapper consoles (`cmd /C ...` and `powershell -WindowStyle Hidden` / `-w hidden`).
+            let hide_wrapper = (t_low.ends_with("cmd.exe") && (a_norm.contains("/c ") || a_norm.starts_with("/c")))
                 || ((t_low.ends_with("powershell.exe") || t_low.ends_with("pwsh.exe"))
-                    && a_low.contains("-windowstyle hidden"));
+                    && (a_norm.contains("-windowstyle hidden") || a_norm.contains("-w hidden")));
             let show = if hide_wrapper { SW_HIDE } else { SW_SHOWNORMAL };
             shell_exec_show(hwnd, "open", &target, &args, &workdir, show)
         }
@@ -230,6 +221,22 @@ pub fn command_string(item: &ItemConfig) -> String {
     }
 }
 
+pub fn open_web_search(hwnd: HWND, query: &str) -> Result<(), String> {
+    let encoded: String = query
+        .trim()
+        .bytes()
+        .flat_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b as char],
+            b' ' => vec!['+'],
+            other => format!("%{other:02X}").chars().collect(),
+        })
+        .collect();
+    if encoded.is_empty() {
+        return Err("Empty search query".to_string());
+    }
+    shell_exec(hwnd, "open", &format!("https://duckduckgo.com/?q={encoded}"), "", "")
+}
+
 pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
     let wide: Vec<u16> = HSTRING::from(text).as_wide().iter().copied().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
@@ -245,38 +252,18 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
         };
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             let _ = CloseClipboard();
             return Err("GlobalLock failed".to_string());
         }
         ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
-        let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0));
+        if SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)).is_err() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return Err("SetClipboardData failed".to_string());
+        }
         let _ = CloseClipboard();
     }
     Ok(())
-}
-
-fn resolve_in_path(cmd: &str) -> Option<String> {
-    let path_var = env::var_os("PATH")?;
-    let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.PS1".to_string());
-    let has_ext = Path::new(cmd).extension().is_some();
-    for dir in env::split_paths(&path_var) {
-        if has_ext {
-            let cand = dir.join(cmd);
-            if cand.is_file() {
-                return Some(cand.to_string_lossy().to_string());
-            }
-        } else {
-            for ext in pathext.split(';') {
-                let ext = ext.trim();
-                if !ext.is_empty() {
-                    let cand = dir.join(format!("{cmd}{ext}"));
-                    if cand.is_file() {
-                        return Some(cand.to_string_lossy().to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
 }

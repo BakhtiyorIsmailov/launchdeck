@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::{atomic_write, MonitorAccount, MonitorConfig};
+use crate::config::{atomic_write, expand_env, MonitorAccount, MonitorConfig};
 use crate::json::{parse_json, Json};
 use crate::sqlite;
 use crate::usage::{civil_from_days, days_from_civil, AccountUsage, UsageSnapshot, WindowUsage};
@@ -49,16 +49,7 @@ pub fn parse_iso(s: &str) -> Option<i64> {
 }
 
 fn expand(path: &str) -> PathBuf {
-    let mut out = String::new();
-    let mut rest = path;
-    while let Some(a) = rest.find('%') {
-        let Some(b) = rest[a + 1..].find('%') else { break };
-        out.push_str(&rest[..a]);
-        out.push_str(&std::env::var(&rest[a + 1..a + 1 + b]).unwrap_or_default());
-        rest = &rest[a + b + 2..];
-    }
-    out.push_str(rest);
-    PathBuf::from(out)
+    PathBuf::from(expand_env(path))
 }
 
 fn num(v: Option<&Json>) -> f64 {
@@ -229,15 +220,26 @@ fn file_sig(path: &Path) -> Option<(i64, u64)> {
 
 fn opencode_sig(db: &Path) -> Option<(i64, u64)> {
     let (mt, sz) = file_sig(db)?;
-    let wal = db.with_file_name(format!(
-        "{}-wal",
-        db.file_name()?.to_string_lossy()
-    ));
-    if let Some((wmt, wsz)) = file_sig(&wal) {
-        Some((mt.max(wmt), sz.wrapping_mul(31).wrapping_add(wsz)))
-    } else {
-        Some((mt, sz))
+    let name = db.file_name()?.to_string_lossy();
+    let mut max_mt = mt;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        for b in v.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(mt as u64);
+    mix(sz);
+    for suffix in ["-wal", "-shm"] {
+        let side = db.with_file_name(format!("{name}{suffix}"));
+        if let Some((smt, ssz)) = file_sig(&side) {
+            max_mt = max_mt.max(smt);
+            mix(smt as u64);
+            mix(ssz);
+        }
     }
+    Some((max_mt, hash))
 }
 
 fn load_file_cache(dir: &Path) -> HashMap<String, CachedFile> {
@@ -283,6 +285,9 @@ fn load_file_cache(dir: &Path) -> HashMap<String, CachedFile> {
 fn save_file_cache(dir: &Path, cache: &HashMap<String, CachedFile>) {
     let mut body = String::with_capacity(cache.len() * 96);
     for (key, cf) in cache {
+        if key.contains('\t') || key.contains('\n') || key.contains('\r') {
+            continue;
+        }
         body.push_str(key);
         body.push('\t');
         body.push_str(&cf.mtime.to_string());
@@ -337,7 +342,13 @@ pub fn load_cached_snapshot(cfg: &MonitorConfig, dir: &Path) -> Option<UsageSnap
     let accounts: Vec<&MonitorAccount> = cfg.accounts.iter().filter(|a| installed(a)).collect();
     let scanned: Vec<Scanned> = accounts
         .iter()
-        .map(|a| Scanned { label: a.label.clone(), kind: a.kind.clone(), tally: Tally::default() })
+        .map(|a| Scanned {
+            label: a.label.clone(),
+            kind: a.kind.clone(),
+            short_label: a.short.clone(),
+            match_items: a.match_items.clone(),
+            tally: Tally::default(),
+        })
         .collect();
     let mut snap = snapshot(cfg, &scanned, &readings, "");
     snap.from_cache_only = true;
@@ -386,10 +397,17 @@ fn parse_claude_reset(s: &str, offset: i64, now: i64) -> Option<i64> {
         Some((d, c)) => (Some(d), c),
         None => (None, s.as_str()),
     };
+    let is_24h = !clock.ends_with("am") && !clock.ends_with("pm");
     let pm = clock.ends_with("pm");
-    let clock = clock.strip_suffix("am").or_else(|| clock.strip_suffix("pm"))?;
+    let clock = clock.strip_suffix("am").or_else(|| clock.strip_suffix("pm")).unwrap_or(clock);
     let (h, m) = clock.split_once(':').unwrap_or((clock, "0"));
-    let secs = (h.parse::<i64>().ok()? % 12 + if pm { 12 } else { 0 }) * HOUR + m.parse::<i64>().ok()? * 60;
+    let hour = h.parse::<i64>().ok()?;
+    let hour24 = if is_24h {
+        if (0..=23).contains(&hour) { hour } else { return None }
+    } else {
+        hour % 12 + if pm { 12 } else { 0 }
+    };
+    let secs = hour24 * HOUR + m.parse::<i64>().ok()? * 60;
     let local = now + offset;
     let today = local.div_euclid(DAY);
     let wall = match date {
@@ -421,17 +439,19 @@ fn parse_claude_reset(s: &str, offset: i64, now: i64) -> Option<i64> {
 fn check_claude(account: &str, offset: i64) -> Result<Vec<Reading>, String> {
     let local = expand("%USERPROFILE%\\.local\\bin\\claude.exe");
     let exe = if local.is_file() { local } else { PathBuf::from("claude") };
-    // Run `claude.exe` directly with CREATE_NO_WINDOW (conhost --headless swallows its piped stdout).
+    // Run `claude.exe` directly with CREATE_NO_WINDOW so piped stdout stays intact.
     let mut cmd = Command::new(&exe);
     cmd.args(["-p", "/usage", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", ""])
-        .current_dir(std::env::temp_dir());
+        .current_dir(std::env::temp_dir())
+        .env_remove("SSH_CONNECTION");
     for (key, _) in std::env::vars_os() {
         let k = key.to_string_lossy().to_ascii_uppercase();
         if (k.starts_with("CLAUDE") || k.starts_with("ANTHROPIC")) && k != "CLAUDE_CONFIG_DIR" {
             cmd.env_remove(&key);
         }
     }
-    let (out, _) = run_capture(cmd, Duration::from_secs(45))?;
+    let (raw_out, raw_err) = run_capture(cmd, Duration::from_secs(45))?;
+    let out = strip_ansi(&raw_out);
     let now = now_secs();
     let mut found = Vec::new();
     // Match by substring because `claude -p /usage` may omit newlines between sections.
@@ -461,7 +481,13 @@ fn check_claude(account: &str, offset: i64) -> Result<Vec<Reading>, String> {
         found.push(Reading { account: account.into(), weekly, pool: String::new(), used, reset, captured: now });
     }
     if found.is_empty() {
-        Err("no limits reported (is Claude Code signed in?)".into())
+        let err_clean = strip_ansi(&raw_err);
+        let snippet: String = err_clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(72).collect();
+        if snippet.is_empty() {
+            Err("no limits reported (is Claude Code signed in?)".into())
+        } else {
+            Err(format!("claude error: {snippet}"))
+        }
     } else {
         Ok(found)
     }
@@ -524,7 +550,7 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
     if !home.is_dir() {
         return Err("profile folder is missing".into());
     }
-    // Invoke `agy.exe` directly with CREATE_NO_WINDOW (`conhost.exe --headless` drops stdout in GUI-subsystem parents).
+    // Invoke `agy.exe` directly with CREATE_NO_WINDOW so piped stdout stays intact in GUI parents.
     let mut cmd = Command::new(&exe);
     cmd.args(["usage", "--json"]);
     let h = home.to_string_lossy().into_owned();
@@ -548,7 +574,7 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
         cmd.env_remove("SSH_CONNECTION");
     }
     let (out, err) = run_capture(cmd, Duration::from_secs(45))?;
-    // `conhost.exe --headless` prepends/appends VT escape sequences around stdout; extract `{...}`.
+    // Extract `{...}` defensively in case a CLI prepends/appends VT or banner lines.
     let clean_json = out
         .find('{')
         .zip(out.rfind('}'))
@@ -803,7 +829,10 @@ fn read_codex_cached(
                 .filter_map(|(key, weekly)| {
                     let b = limits.get(key)?;
                     let used = b.get("used_percent")?.as_f64()?;
-                    let reset = num(b.get("resets_at")) as i64;
+                    if !used.is_finite() || !(0.0..=100.0).contains(&used) {
+                        return None;
+                    }
+                    let reset = num(b.get("resets_at")).max(0.0) as i64;
                     Some((weekly, used, reset, at))
                 })
                 .collect();
@@ -1006,7 +1035,12 @@ fn read_opencode_cached(
     let mut local = Tally::default();
     let secs = |raw: i64| if raw > 1_000_000_000_000 { raw / 1000 } else { raw };
     let mut with_messages = HashSet::new();
-    let ok1 = sqlite::query(db, "SELECT session_id, time_updated, data FROM message", |row| {
+    let since_ms = since.saturating_mul(1000);
+    let msg_sql = format!(
+        "SELECT session_id, time_updated, data FROM message \
+         WHERE (time_updated >= {since} AND time_updated < 1000000000000) OR time_updated >= {since_ms}"
+    );
+    let ok1 = sqlite::query(db, &msg_sql, |row| {
         let Some(doc) = parse_json(&row.text(2)) else { return };
         let Some(tk) = doc.get("tokens") else { return };
         let input = num(tk.get("input")) + num(path_of(tk, &["cache", "write"]));
@@ -1021,9 +1055,12 @@ fn read_opencode_cached(
         }
     });
     // Sessions recorded before per-message counts existed.
-    let sql = "SELECT id, time_updated, tokens_input + tokens_cache_write, tokens_output + tokens_reasoning, \
-               tokens_cache_read FROM session";
-    let ok2 = sqlite::query(db, sql, |row| {
+    let sql = format!(
+        "SELECT id, time_updated, tokens_input + tokens_cache_write, tokens_output + tokens_reasoning, \
+         tokens_cache_read FROM session \
+         WHERE (time_updated >= {since} AND time_updated < 1000000000000) OR time_updated >= {since_ms}"
+    );
+    let ok2 = sqlite::query(db, &sql, |row| {
         let at = secs(row.int(1));
         if at >= since && !with_messages.contains(&row.text(0)) {
             local.add(at, row.int(2) as f64, row.int(3) as f64, row.int(4) as f64, 0.0);
@@ -1139,6 +1176,8 @@ fn window_pool(
 struct Scanned {
     label: String,
     kind: String,
+    short_label: String,
+    match_items: Vec<String>,
     tally: Tally,
 }
 
@@ -1196,7 +1235,8 @@ fn snapshot(cfg: &MonitorConfig, scanned: &[Scanned], readings: &[Reading], note
         let account = AccountUsage {
             label: s.label.clone(),
             provider: s.kind.clone(),
-            mode: String::new(),
+            short_label: s.short_label.clone(),
+            match_items: s.match_items.clone(),
             five_hour: fill(1, false),
             weekly: fill(3, true),
             daily_tokens: u[2].0,
@@ -1274,7 +1314,13 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
             }
             _ => {}
         }
-        scanned.push(Scanned { label: acc.label.clone(), kind: acc.kind.clone(), tally });
+        scanned.push(Scanned {
+            label: acc.label.clone(),
+            kind: acc.kind.clone(),
+            short_label: acc.short.clone(),
+            match_items: acc.match_items.clone(),
+            tally,
+        });
     }
 
     let before_len = file_cache.len();
@@ -1295,7 +1341,7 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
             let asked = match check {
                 Check::Passive => false,
                 Check::All => true,
-                Check::One(label) => a.label.eq_ignore_ascii_case(label),
+                Check::One(label) => a.label.eq_ignore_ascii_case(crate::usage::base_account_label(label)),
             };
             match a.kind.as_str() {
                 "claude" => age > if asked { 30 } else { 300 },
