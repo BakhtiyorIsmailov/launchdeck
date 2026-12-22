@@ -34,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_TRAYICON: u32 = WM_USER + 10;
 pub const WM_USAGE_UPDATED: u32 = WM_USER + 11;
+pub const WM_WEATHER_UPDATED: u32 = WM_USER + 12;
 pub const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 pub const WM_LBUTTONDBLCLK_MSG: u32 = 0x0203;
 pub const WM_DROPFILES_MSG: u32 = 0x0233;
@@ -338,16 +339,23 @@ pub fn is_foreground_fullscreen(panel_hwnd: HWND, edge_hwnd: HWND, target_mon: H
     }
 }
 
+pub fn local_second() -> u32 {
+    crate::weather::local_second()
+}
+
 /// Event-driven WinEvent callback: catches app switches & completed window move/resize.
 pub unsafe extern "system" fn win_event_proc(
     _h_hook: isize,
-    _event: u32,
+    event: u32,
     _hwnd: HWND,
     _id_object: i32,
     _id_child: i32,
     _id_event_thread: u32,
     _event_time: u32,
 ) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        crate::win_edge::refresh_media_safe();
+    }
     crate::win_edge::position_edge_safe();
 }
 

@@ -84,7 +84,7 @@ pub fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
 }
 
 pub const THEME_NAMES: &[(&str, &str)] = &[
-    ("dark", "Dark (Default)"),
+    ("dark", "Obsidian (Default)"),
     ("oled", "OLED Black"),
     ("frosted", "Frosted Glass"),
     ("midnight", "Midnight"),

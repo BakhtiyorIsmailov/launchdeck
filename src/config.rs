@@ -139,6 +139,32 @@ pub struct GeneralConfig {
     pub trim_ram_on_hide: bool,
     /// Opt-in native shell:AppsFolder UWP app indexing.
     pub scan_uwp_apps: bool,
+    /// Show live clock (hour:minute) in Dynamic Island and panel header.
+    pub show_clock: bool,
+    /// 24-hour clock format when true, 12-hour AM/PM when false.
+    pub clock_24h: bool,
+    /// Show short date alongside the clock in expanded Island.
+    pub show_date: bool,
+    /// Show seconds on the clock (uses a 1s timer while visible).
+    pub clock_show_seconds: bool,
+    /// Show Spotify / browser / VLC media info & playback controls.
+    pub show_media: bool,
+    /// Opt-in weather via free keyless Open-Meteo (HTTPS via Windows winhttp.dll).
+    pub show_weather: bool,
+    /// City name to geocode via Open-Meteo (e.g. "Tashkent", "London").
+    pub weather_city: String,
+    /// Optional explicit latitude (overrides geocoding when non-zero).
+    pub weather_lat: f64,
+    /// Optional explicit longitude (overrides geocoding when non-zero).
+    pub weather_lon: f64,
+    /// "celsius" or "fahrenheit".
+    pub weather_unit: String,
+    /// Minimum minutes between Open-Meteo refreshes (5..=180).
+    pub weather_refresh_mins: u32,
+    /// Show AI quota LEDs / bars inside the Dynamic Island.
+    pub show_island_limits: bool,
+    /// Show the built-in one-click Settings page in the sidebar.
+    pub show_settings_page: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +254,19 @@ impl Default for GeneralConfig {
             clipboard_history: false,
             trim_ram_on_hide: true,
             scan_uwp_apps: false,
+            show_clock: true,
+            clock_24h: true,
+            show_date: true,
+            clock_show_seconds: false,
+            show_media: true,
+            show_weather: false,
+            weather_city: String::new(),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_unit: "celsius".to_string(),
+            weather_refresh_mins: 30,
+            show_island_limits: true,
+            show_settings_page: true,
         }
     }
 }
@@ -461,6 +500,23 @@ fn sanitize_config(cfg: &mut Config) {
     cfg.general.columns = cfg.general.columns.clamp(2, 5);
     cfg.general.island_anim_ms = cfg.general.island_anim_ms.min(400);
     cfg.general.hover_leave_ms = cfg.general.hover_leave_ms.min(1000);
+    cfg.general.weather_refresh_mins = cfg.general.weather_refresh_mins.clamp(5, 180);
+    let unit = cfg.general.weather_unit.trim().to_ascii_lowercase();
+    cfg.general.weather_unit = if unit.starts_with('f') {
+        "fahrenheit".to_string()
+    } else {
+        "celsius".to_string()
+    };
+    if !cfg.general.weather_lat.is_finite() {
+        cfg.general.weather_lat = 0.0;
+    } else {
+        cfg.general.weather_lat = cfg.general.weather_lat.clamp(-90.0, 90.0);
+    }
+    if !cfg.general.weather_lon.is_finite() {
+        cfg.general.weather_lon = 0.0;
+    } else {
+        cfg.general.weather_lon = cfg.general.weather_lon.clamp(-180.0, 180.0);
+    }
     let style = cfg.general.island_style.trim().to_ascii_lowercase();
     cfg.general.island_style = if style == "notch" { "notch".to_string() } else { "pill".to_string() };
     let ind = cfg.general.island_indicator.trim().to_ascii_lowercase();

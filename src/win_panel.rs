@@ -1,26 +1,27 @@
 //! Main panel window proc, show/hide/toggle/reload lifecycle, command-prefix launch dispatch, clipboard & drop support.
 use crate::collect::Check;
 use crate::commands::terminate_process;
-use crate::config::{load_or_create_config, EdgePosition, ItemConfig, ItemKind};
+use crate::config::{load_or_create_config, save_config, EdgePosition, ItemConfig, ItemKind};
 use crate::launcher::{
     copy_text_to_clipboard, launch_item, launch_terminal, open_in_editor, open_web_search,
 };
+use crate::media::{media_next, media_play_pause, media_prev};
 use crate::shelf::{extract_drop_paths, open_shelf_path};
-use crate::theme::Theme;
+use crate::theme::{Theme, THEME_NAMES};
 use crate::ui::{FooterButton, HeaderButton, HitTarget};
 use crate::win_edge::{
-    apply_edge_placement, compute_edge_placement, position_edge_safe, start_pomo_timer_safe,
-    stop_pomo_timer_safe, toggle_pomo_timer_safe,
+    apply_edge_placement, compute_edge_placement, position_edge_safe, refresh_media_safe,
+    start_pomo_timer_safe, stop_pomo_timer_safe, sync_clock_timer, toggle_pomo_timer_safe,
 };
 use crate::win_menus::{show_tile_context_menu, show_tray_menu, show_usage_context_menu};
 use crate::win_shell::{
     apply_dwm_chrome, get_dpi_scale, handle_display_change, handle_session_end,
-    register_configured_hotkey, register_tray_icon, remove_tray_icon, resolve_monitor_work_area,
-    trim_working_set, HOTKEY_ID, SPI_SETWORKAREA_ID, WM_CAPTURECHANGED_MSG,
-    WM_CLIPBOARDUPDATE_MSG, WM_DROPFILES_MSG, WM_LBUTTONDBLCLK_MSG, WM_MOUSELEAVE_MSG,
-    WM_TRAYICON, WM_USAGE_UPDATED,
+    monitor_count, register_configured_hotkey, register_tray_icon, remove_tray_icon,
+    resolve_monitor_work_area, trim_working_set, HOTKEY_ID, SPI_SETWORKAREA_ID,
+    WM_CAPTURECHANGED_MSG, WM_CLIPBOARDUPDATE_MSG, WM_DROPFILES_MSG, WM_LBUTTONDBLCLK_MSG,
+    WM_MOUSELEAVE_MSG, WM_TRAYICON, WM_USAGE_UPDATED, WM_WEATHER_UPDATED,
 };
-use crate::{spawn_usage_fetch, PENDING_USAGE, RT};
+use crate::{spawn_usage_fetch, spawn_weather_fetch, PENDING_USAGE, PENDING_WEATHER, RT};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
@@ -174,7 +175,9 @@ pub fn show_panel_safe() {
         }
         position_edge_safe();
     }
+    refresh_media_safe();
     spawn_usage_fetch(Check::Passive);
+    spawn_weather_fetch(false);
 }
 
 pub fn hide_panel_safe() {
@@ -263,7 +266,10 @@ pub fn reload_config_safe(rescan: bool) {
             }
         }
     }
+    sync_clock_timer();
+    refresh_media_safe();
     spawn_usage_fetch(Check::Passive);
+    spawn_weather_fetch(false);
 }
 
 pub fn launch_item_safe(item: &ItemConfig) {
@@ -356,6 +362,147 @@ pub fn launch_item_safe(item: &ItemConfig) {
             }
             return;
         }
+        if let Some(op) = rest.strip_prefix("media:") {
+            match op {
+                "prev" => media_prev(),
+                "next" => media_next(),
+                _ => media_play_pause(),
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            refresh_media_safe();
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        }
+        if let Some(city) = rest.strip_prefix("city:") {
+            RT.with(|c| {
+                if let Some(rt) = c.borrow_mut().as_mut() {
+                    rt.state.config.general.weather_city = city.trim().to_string();
+                    rt.state.config.general.weather_lat = 0.0;
+                    rt.state.config.general.weather_lon = 0.0;
+                    rt.state.config.general.show_weather = true;
+                    let _ = save_config(&rt.state.config_path, &rt.state.config);
+                    rt.state.search_query.clear();
+                    rt.state.rebuild_pages();
+                    if let Some(idx) = rt.state.pages.iter().position(|p| p.id == "__settings__") {
+                        rt.state.active_page = idx;
+                    }
+                    rt.state.rebuild_displayed();
+                }
+            });
+            spawn_weather_fetch(true);
+            position_edge_safe();
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        }
+        if let Some(key) = rest.strip_prefix("cfg:") {
+            if key == "edit_config" {
+                let p = RT.with(|c| c.borrow().as_ref().map(|r| r.state.config_path.clone()));
+                if let Some(path) = p {
+                    let _ = open_in_editor(hwnd, &path);
+                }
+                return;
+            }
+            if key == "weather_refresh" {
+                spawn_weather_fetch(true);
+                return;
+            }
+            let mut need_rescan = false;
+            let mut need_weather = false;
+            let theme_opt = RT.with(|c| {
+                let mut guard = c.borrow_mut();
+                let rt = guard.as_mut()?;
+                let g = &mut rt.state.config.general;
+                match key {
+                    "show_clock" => g.show_clock = !g.show_clock,
+                    "clock_24h" => g.clock_24h = !g.clock_24h,
+                    "show_date" => g.show_date = !g.show_date,
+                    "clock_show_seconds" => g.clock_show_seconds = !g.clock_show_seconds,
+                    "show_media" => g.show_media = !g.show_media,
+                    "show_weather" => {
+                        g.show_weather = !g.show_weather;
+                        need_weather = g.show_weather;
+                    }
+                    "weather_unit" => {
+                        g.weather_unit = if g.weather_unit == "fahrenheit" {
+                            "celsius".to_string()
+                        } else {
+                            "fahrenheit".to_string()
+                        };
+                        need_weather = g.show_weather;
+                    }
+                    "show_island_limits" => g.show_island_limits = !g.show_island_limits,
+                    "island_style" => {
+                        g.island_style = if g.island_style == "notch" {
+                            "pill".to_string()
+                        } else {
+                            "notch".to_string()
+                        };
+                    }
+                    "island_indicator" => {
+                        g.island_indicator = if g.island_indicator == "rings" {
+                            "dots".to_string()
+                        } else {
+                            "rings".to_string()
+                        };
+                    }
+                    "theme" => {
+                        let cur = THEME_NAMES
+                            .iter()
+                            .position(|(id, _)| *id == g.theme.as_str())
+                            .unwrap_or(0);
+                        g.theme = THEME_NAMES[(cur + 1) % THEME_NAMES.len()].0.to_string();
+                    }
+                    "island_monitor" => {
+                        let cnt = monitor_count();
+                        let mut choices = vec!["primary".to_string(), "cursor".to_string()];
+                        for i in 0..cnt.min(6) {
+                            choices.push(format!("index:{i}"));
+                        }
+                        let cur = choices.iter().position(|x| x == &g.island_monitor).unwrap_or(0);
+                        g.island_monitor = choices[(cur + 1) % choices.len()].clone();
+                    }
+                    "island_anim_ms" => {
+                        g.island_anim_ms = if g.island_anim_ms > 0 { 0 } else { 180 };
+                    }
+                    "clipboard_history" => g.clipboard_history = !g.clipboard_history,
+                    "trim_ram_on_hide" => g.trim_ram_on_hide = !g.trim_ram_on_hide,
+                    "scan_uwp_apps" => {
+                        g.scan_uwp_apps = !g.scan_uwp_apps;
+                        need_rescan = true;
+                    }
+                    _ => {}
+                }
+                let _ = save_config(&rt.state.config_path, &rt.state.config);
+                rt.state.clipboard.sync_listener(rt.panel_hwnd, rt.state.config.general.clipboard_history);
+                if need_rescan {
+                    rt.state.all_apps = if rt.state.config.general.scan_start_menu {
+                        crate::catalog::scan_all_apps(rt.state.config.general.scan_uwp_apps)
+                    } else {
+                        Vec::new()
+                    };
+                }
+                rt.state.rebuild_pages();
+                rt.state.rebuild_displayed();
+                Some(Theme::from_name(&rt.state.config.general.theme))
+            });
+            if let Some(theme) = theme_opt {
+                apply_dwm_chrome(hwnd, &theme);
+                sync_clock_timer();
+                refresh_media_safe();
+                if need_weather {
+                    spawn_weather_fetch(true);
+                }
+                position_edge_safe();
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            return;
+        }
     }
 
     match launch_item(hwnd, item, &pref) {
@@ -388,7 +535,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let toggle_msg = RT.with(|c| c.borrow().as_ref().map(|r| r.toggle_msg).unwrap_or(0));
+    let toggle_msg = crate::TOGGLE_MSG_ID.load(std::sync::atomic::Ordering::Relaxed);
     if toggle_msg != 0 && msg == toggle_msg {
         toggle_panel_safe();
         return LRESULT(0);
@@ -420,6 +567,28 @@ pub unsafe extern "system" fn panel_wnd_proc(
                     position_edge_safe();
                 } else {
                     let _ = InvalidateRect(edge_hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_WEATHER_UPDATED => {
+            let wdata = PENDING_WEATHER.lock().ok().and_then(|mut s| s.take());
+            let redraw = RT.with(|c| {
+                let mut guard = c.borrow_mut();
+                let rt = guard.as_mut()?;
+                rt.state.weather_loading = false;
+                if let Some(w) = wdata {
+                    rt.state.weather = Some(w);
+                    return Some((rt.state.panel_visible, rt.state.config.general.edge_button == EdgePosition::Island));
+                }
+                None
+            });
+            if let Some((panel_vis, is_island)) = redraw {
+                if panel_vis {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                if is_island {
+                    position_edge_safe();
                 }
             }
             LRESULT(0)
@@ -657,6 +826,16 @@ pub unsafe extern "system" fn panel_wnd_proc(
                     HitTarget::ClearSearch => {
                         rt.state.search_query.clear();
                         rt.state.rebuild_displayed();
+                        Action::Repaint
+                    }
+                    HitTarget::ClockPill => {
+                        if let Some(idx) = rt.state.pages.iter().position(|p| p.id == "__settings__") {
+                            rt.state.set_page(idx);
+                        }
+                        Action::Repaint
+                    }
+                    HitTarget::WeatherPill => {
+                        spawn_weather_fetch(true);
                         Action::Repaint
                     }
                     HitTarget::HeaderBtn(HeaderButton::Close) => Action::Hide,

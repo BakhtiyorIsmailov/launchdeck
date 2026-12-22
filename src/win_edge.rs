@@ -1,14 +1,16 @@
 //! Edge dock / Dynamic Island window proc, single-DIB ease-out morph animation, leave grace, Pomodoro timer, and File Shelf drop target.
 use crate::config::{save_config, EdgePosition};
+use crate::media::{media_next, media_play_pause, media_prev, query_media};
 use crate::shelf::extract_drop_paths;
+use crate::ui::compute_island_bands;
 use crate::win_menus::show_edge_context_menu;
 use crate::win_panel::{show_panel_safe, toggle_panel_safe};
 use crate::win_shell::{
     anim_frame_ms, get_dpi_scale, handle_display_change, handle_session_end,
-    is_foreground_fullscreen, resolve_monitor_work_area, WM_DROPFILES_MSG, WM_MOUSELEAVE_MSG,
-    WM_NCHITTEST_MSG, SPI_SETWORKAREA_ID,
+    is_foreground_fullscreen, local_second, resolve_monitor_work_area, WM_DROPFILES_MSG,
+    WM_MOUSELEAVE_MSG, WM_NCHITTEST_MSG, SPI_SETWORKAREA_ID,
 };
-use crate::{Runtime, RT};
+use crate::{spawn_weather_fetch, Runtime, RT};
 use std::cell::Cell;
 use std::mem::size_of;
 use std::time::Instant;
@@ -30,13 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TIMER_ANIM: usize = 1;
 const TIMER_LEAVE: usize = 2;
 const TIMER_POMO: usize = 3;
+const TIMER_CLOCK: usize = 4;
+const TIMER_MEDIA_REFRESH: usize = 5;
 
-const IDLE_PILL_W: f32 = 74.0;
-const IDLE_PILL_W_RINGS: f32 = 90.0;
-const IDLE_PILL_W_TIMER: f32 = 88.0;
 const IDLE_PILL_H: f32 = 28.0;
-const EXPANDED_W: f32 = 360.0;
-const EXPANDED_H: f32 = 94.0;
 
 #[link(name = "user32")]
 extern "system" {
@@ -70,15 +69,96 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
+pub fn sync_clock_timer() {
+    let info = RT.with(|c| {
+        let guard = c.borrow();
+        let rt = guard.as_ref()?;
+        Some((
+            rt.edge_hwnd,
+            rt.state.config.general.show_clock,
+            rt.state.config.general.clock_show_seconds,
+        ))
+    });
+    let Some((hwnd, enabled, show_secs)) = info else { return };
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_CLOCK);
+        if enabled {
+            let ms = if show_secs {
+                1000
+            } else {
+                ((60 - local_second().min(59)).max(1)) * 1000
+            };
+            let _ = SetTimer(hwnd, TIMER_CLOCK, ms, None);
+        }
+    }
+}
+
+pub fn refresh_media_safe() {
+    let prev = RT.with(|c| {
+        let guard = c.borrow();
+        let rt = guard.as_ref()?;
+        if !rt.state.config.general.show_media {
+            return None;
+        }
+        Some(rt.state.media.clone())
+    });
+    let Some(prev) = prev else { return };
+    // Never hold `RT` borrow across `EnumWindows` / `GetWindowTextW` (synchronous `WM_GETTEXT` re-entrancy!).
+    let next = query_media(&prev);
+    let changed = RT.with(|c| {
+        let mut guard = c.borrow_mut();
+        let Some(rt) = guard.as_mut() else { return false };
+        if next != rt.state.media {
+            rt.state.media = next;
+            return true;
+        }
+        false
+    });
+    if changed {
+        position_edge_safe();
+    }
+}
+
 fn idle_dims(rt: &Runtime, max_lw: f32) -> (f32, f32) {
-    let w = if rt.state.timer.is_active() {
-        IDLE_PILL_W_TIMER
-    } else if rt.state.config.general.island_indicator == "rings" {
-        IDLE_PILL_W_RINGS
-    } else {
-        IDLE_PILL_W
-    };
-    (w.min(max_lw), IDLE_PILL_H)
+    let g = &rt.state.config.general;
+    if rt.state.timer.is_active() {
+        return (88.0f32.min(max_lw), IDLE_PILL_H);
+    }
+    let has_pills = g.show_island_limits
+        && rt
+            .state
+            .usage
+            .as_ref()
+            .is_some_and(|s| s.online && !s.accounts.is_empty());
+    let has_weather = g.show_weather && rt.state.weather.as_ref().is_some_and(|w| w.has_temp());
+    let playing = g.show_media && rt.state.media.playing;
+
+    let mut w: f32 = 24.0; // left pad + 2x2 glyph + right pad
+    if playing {
+        w += 11.0;
+    }
+    if g.show_clock {
+        w += if g.clock_show_seconds {
+            50.0
+        } else if !g.clock_24h {
+            46.0
+        } else {
+            34.0
+        };
+    }
+    if has_weather {
+        w += if g.show_clock { 36.0 } else { 30.0 };
+    }
+    if has_pills {
+        if g.show_clock || has_weather {
+            w += 9.0; // separator
+        }
+        w += if g.island_indicator == "rings" { 56.0 } else { 44.0 };
+    }
+    if !has_pills && !g.show_clock && !has_weather && !playing {
+        w = 88.0;
+    }
+    (w.clamp(68.0, max_lw), IDLE_PILL_H)
 }
 
 pub fn compute_edge_placement(rt: &mut Runtime) -> EdgePlacement {
@@ -103,10 +183,11 @@ pub fn compute_edge_placement(rt: &mut Runtime) -> EdgePlacement {
     rt.state.edge_dpi_scale = scale;
 
     if edge == EdgePosition::Island {
-        let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(IDLE_PILL_W);
+        let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
         let (idle_w, idle_h) = idle_dims(rt, max_lw);
-        let exp_w = EXPANDED_W.min(max_lw);
-        let exp_h = EXPANDED_H;
+        let bands = compute_island_bands(&rt.state, max_lw);
+        let exp_w = bands.expanded_w;
+        let exp_h = bands.expanded_h;
         let is_notch = rt.state.config.general.island_style == "notch";
 
         let morph = if rt.state.panel_visible {
@@ -462,6 +543,19 @@ pub unsafe extern "system" fn edge_wnd_proc(
                         let _ = InvalidateRect(panel_hwnd, None, false);
                     }
                 }
+                TIMER_CLOCK => {
+                    // Re-align minute timer to the top of the next minute (1 wake/min = 0.00% CPU).
+                    sync_clock_timer();
+                    position_edge_safe();
+                    let p = RT.with(|c| c.borrow().as_ref().map(|r| (r.panel_hwnd, r.state.panel_visible)));
+                    if let Some((ph, true)) = p {
+                        let _ = InvalidateRect(ph, None, false);
+                    }
+                }
+                TIMER_MEDIA_REFRESH => {
+                    let _ = KillTimer(hwnd, TIMER_MEDIA_REFRESH);
+                    refresh_media_safe();
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -570,6 +664,8 @@ pub unsafe extern "system" fn edge_wnd_proc(
             if let Some(p) = drag_p {
                 apply_edge_placement(p);
             } else if start_expand {
+                refresh_media_safe();
+                spawn_weather_fetch(false);
                 begin_morph(hwnd, true);
             }
             if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
@@ -630,6 +726,54 @@ pub unsafe extern "system" fn edge_wnd_proc(
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
+            let lx_ly = {
+                let px = (lparam.0 & 0xFFFF) as u16 as i16 as f32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+                RT.with(|c| {
+                    let guard = c.borrow();
+                    let rt = guard.as_ref()?;
+                    let scale = rt.state.edge_dpi_scale.max(0.5);
+                    Some((px / scale, py / scale))
+                })
+            };
+            // Check clickable media buttons inside the expanded Dynamic Island before toggling panel.
+            let media_hit = lx_ly.and_then(|(lx, ly)| {
+                RT.with(|c| {
+                    let guard = c.borrow();
+                    let rt = guard.as_ref()?;
+                    if rt.state.config.general.edge_button != EdgePosition::Island
+                        || rt.state.island_morph < 0.68
+                        || rt.state.panel_visible
+                    {
+                        return None;
+                    }
+                    let (_, work) = resolve_monitor_work_area(&rt.state.config.general.island_monitor, None);
+                    let scale = rt.state.edge_dpi_scale.max(0.5);
+                    let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
+                    let b = compute_island_bands(&rt.state, max_lw);
+                    if !b.show_media {
+                        return None;
+                    }
+                    if b.media_prev.contains(lx, ly) {
+                        Some(0u8)
+                    } else if b.media_play.contains(lx, ly) {
+                        Some(1u8)
+                    } else if b.media_next.contains(lx, ly) {
+                        Some(2u8)
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(op) = media_hit {
+                match op {
+                    0 => media_prev(),
+                    1 => media_play_pause(),
+                    _ => media_next(),
+                }
+                let _ = SetTimer(hwnd, TIMER_MEDIA_REFRESH, 450, None);
+                return LRESULT(0);
+            }
             let should_toggle = RT.with(|c| {
                 let mut guard = c.borrow_mut();
                 let rt = guard.as_mut()?;

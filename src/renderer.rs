@@ -2,11 +2,15 @@ use crate::catalog::make_badge;
 use crate::config::{EdgePosition, ItemConfig, ItemKind};
 use crate::icons::IconCache;
 use crate::theme::{parse_hex_color, rgb, rgba, with_alpha, Theme};
-use crate::ui::{AppState, FooterButton, HeaderButton, HitTarget, RectF, FOOTER_H, HEADER_H, SIDEBAR_W};
+use crate::ui::{
+    compute_island_bands, AppState, FooterButton, HeaderButton, HitTarget, RectF, FOOTER_H,
+    HEADER_H, SIDEBAR_W,
+};
 use crate::usage::{
     fmt_age, fmt_pct, fmt_tokens, island_pills, match_account_for_item, time_until_short_at,
     unix_now, AccountUsage, BarKind, UsageSnapshot,
 };
+use crate::weather::{local_clock_strings, WeatherIcon};
 use std::mem::size_of;
 use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
@@ -504,6 +508,110 @@ impl Renderer {
         }
     }
 
+    fn draw_weather_icon(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        icon: WeatherIcon,
+        cx: f32,
+        cy: f32,
+        theme: &Theme,
+    ) {
+        let line = |x1: f32, y1: f32, x2: f32, y2: f32, c: D2D1_COLOR_F, w: f32| unsafe {
+            brush.SetColor(&c);
+            rt.DrawLine(D2D_POINT_2F { x: x1, y: y1 }, D2D_POINT_2F { x: x2, y: y2 }, brush, w, None);
+        };
+        match icon {
+            WeatherIcon::ClearDay => {
+                let sun = rgb(251, 191, 36);
+                fill_rr(rt, brush, RectF::new(cx - 3.4, cy - 3.4, 6.8, 6.8), 3.4, sun);
+                for a in 0..8 {
+                    let ang = (a as f32) * std::f32::consts::FRAC_PI_4;
+                    line(cx + ang.cos() * 4.8, cy + ang.sin() * 4.8, cx + ang.cos() * 6.4, cy + ang.sin() * 6.4, sun, 1.1);
+                }
+            }
+            WeatherIcon::ClearNight => {
+                let moon = rgb(196, 181, 253);
+                fill_rr(rt, brush, RectF::new(cx - 4.0, cy - 4.0, 8.0, 8.0), 4.0, moon);
+                fill_rr(rt, brush, RectF::new(cx - 1.2, cy - 5.2, 6.8, 6.8), 3.4, theme.island_bg_hover);
+            }
+            WeatherIcon::Rain => {
+                let c = rgb(148, 163, 184);
+                fill_rr(rt, brush, RectF::new(cx - 5.5, cy - 3.8, 11.0, 5.2), 2.6, c);
+                let drop = rgb(56, 189, 248);
+                line(cx - 3.0, cy + 2.6, cx - 4.0, cy + 5.6, drop, 1.2);
+                line(cx + 0.2, cy + 2.6, cx - 0.8, cy + 5.6, drop, 1.2);
+                line(cx + 3.4, cy + 2.6, cx + 2.4, cy + 5.6, drop, 1.2);
+            }
+            WeatherIcon::Snow => {
+                let c = rgb(224, 242, 254);
+                fill_rr(rt, brush, RectF::new(cx - 5.5, cy - 3.8, 11.0, 5.2), 2.6, rgb(148, 163, 184));
+                fill_rr(rt, brush, RectF::new(cx - 3.8, cy + 2.8, 2.0, 2.0), 1.0, c);
+                fill_rr(rt, brush, RectF::new(cx - 0.8, cy + 4.0, 2.0, 2.0), 1.0, c);
+                fill_rr(rt, brush, RectF::new(cx + 2.4, cy + 2.8, 2.0, 2.0), 1.0, c);
+            }
+            WeatherIcon::Storm => {
+                fill_rr(rt, brush, RectF::new(cx - 5.5, cy - 4.2, 11.0, 5.2), 2.6, rgb(100, 116, 139));
+                let bolt = rgb(250, 204, 21);
+                line(cx + 0.5, cy + 1.0, cx - 1.8, cy + 3.8, bolt, 1.3);
+                line(cx - 1.8, cy + 3.8, cx + 1.2, cy + 3.8, bolt, 1.3);
+                line(cx + 1.2, cy + 3.8, cx - 1.0, cy + 6.4, bolt, 1.3);
+            }
+            WeatherIcon::Fog => {
+                let c = rgb(148, 163, 184);
+                line(cx - 5.0, cy - 2.2, cx + 5.0, cy - 2.2, c, 1.3);
+                line(cx - 6.0, cy + 0.5, cx + 6.0, cy + 0.5, c, 1.3);
+                line(cx - 4.0, cy + 3.2, cx + 4.0, cy + 3.2, c, 1.3);
+            }
+            _ => {
+                let c = rgb(186, 198, 216);
+                fill_rr(rt, brush, RectF::new(cx - 5.6, cy - 1.8, 11.2, 5.4), 2.7, c);
+                fill_rr(rt, brush, RectF::new(cx - 3.6, cy - 4.4, 6.4, 5.2), 2.6, c);
+            }
+        }
+    }
+
+    fn draw_media_glyph(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        kind: &str,
+        r: RectF,
+        c: D2D1_COLOR_F,
+    ) {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        let tri = |pts: [(f32, f32); 3]| unsafe {
+            let Ok(geo) = self.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(D2D_POINT_2F { x: pts[0].0, y: pts[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(D2D_POINT_2F { x: pts[1].0, y: pts[1].1 });
+            sink.AddLine(D2D_POINT_2F { x: pts[2].0, y: pts[2].1 });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                brush.SetColor(&c);
+                rt.FillGeometry(&geo, brush, None);
+            }
+        };
+        match kind {
+            "prev" => {
+                fill_rr(rt, brush, RectF::new(cx - 4.2, cy - 4.0, 1.6, 8.0), 0.5, c);
+                tri([(cx + 3.6, cy - 4.0), (cx - 2.0, cy), (cx + 3.6, cy + 4.0)]);
+            }
+            "next" => {
+                fill_rr(rt, brush, RectF::new(cx + 2.6, cy - 4.0, 1.6, 8.0), 0.5, c);
+                tri([(cx - 3.6, cy - 4.0), (cx + 2.0, cy), (cx - 3.6, cy + 4.0)]);
+            }
+            "pause" => {
+                fill_rr(rt, brush, RectF::new(cx - 3.6, cy - 4.2, 2.5, 8.4), 0.8, c);
+                fill_rr(rt, brush, RectF::new(cx + 1.1, cy - 4.2, 2.5, 8.4), 0.8, c);
+            }
+            _ => {
+                tri([(cx - 3.0, cy - 4.4), (cx + 4.2, cy), (cx - 3.0, cy + 4.4)]);
+            }
+        }
+    }
+
     fn draw_nav_icon(&self, icon: &str, cx: f32, cy: f32, c: D2D1_COLOR_F) {
         match icon {
             "star" => {
@@ -652,7 +760,7 @@ impl Renderer {
             self.fill_round(icon_box, 8.0, badge_bg);
             self.stroke_round(icon_box, 8.0, with_alpha(accent, if missing { 0.2 } else { 0.55 }), 1.0);
             let badge_text = if !item.badge.trim().is_empty() {
-                item.badge.trim().chars().take(2).collect::<String>()
+                item.badge.trim().chars().take(3).collect::<String>()
             } else {
                 make_badge(&item.name)
             };
@@ -661,7 +769,7 @@ impl Renderer {
             } else {
                 theme.text_primary
             };
-            self.draw_text(&badge_text, &self.fmt_badge, icon_box, text_col);
+            self.draw_text(&badge_text, if badge_text.len() >= 3 { &self.fmt_pill } else { &self.fmt_badge }, icon_box, text_col);
         }
 
         let pill_info = if item.target.starts_with("action:copy:") {
@@ -678,6 +786,12 @@ impl Renderer {
             Some(("CLIP", with_alpha(accent, 0.22), theme.text_secondary))
         } else if item.target.starts_with("action:shelf:") {
             Some(("FILE", with_alpha(theme.status_share, 0.20), theme.text_secondary))
+        } else if item.target.starts_with("action:cfg:") {
+            Some(("SET", with_alpha(accent, 0.20), theme.text_secondary))
+        } else if item.target.starts_with("action:city:") {
+            Some(("CITY", with_alpha(theme.status_share, 0.22), theme.text_primary))
+        } else if item.target.starts_with("action:media:") {
+            Some(("PLAY", with_alpha(theme.status_ok, 0.22), theme.text_primary))
         } else {
             match item.kind {
                 ItemKind::Cli => Some(("CLI", with_alpha(accent, 0.24), theme.text_primary)),
@@ -994,7 +1108,7 @@ impl Renderer {
         let text_rect = RectF::new(sr.x + 32.0, sr.y, sr.w - 64.0, sr.h);
         if state.search_query.is_empty() {
             self.draw_text(
-                "Search apps, or try = math · > cmd · ? web · t 25m · kill ...",
+                "Search apps, or = math · > cmd · t 25m · city · kill",
                 &self.fmt_search,
                 text_rect,
                 theme.text_muted,
@@ -1007,6 +1121,32 @@ impl Renderer {
                 self.fill_round(clr, 6.0, theme.nav_hover);
             }
             self.draw_text("×", &self.fmt_btn, clr, theme.text_secondary);
+        }
+
+        // Optional live Clock & Weather pills in the panel header
+        if let Some(cr) = state.layout.clock_pill_rect {
+            let hov = state.hover == HitTarget::ClockPill;
+            self.fill_round(cr, 8.0, if hov { theme.card_hover } else { theme.search_bg });
+            self.stroke_round(cr, 8.0, if hov { theme.card_border_hover } else { theme.card_border }, 1.0);
+            let (time_s, _) = local_clock_strings(state.config.general.clock_24h, state.config.general.clock_show_seconds);
+            self.draw_text_tnum(&time_s, &self.fmt_btn, cr, theme.text_primary);
+        }
+        if let Some(wr) = state.layout.weather_pill_rect {
+            let hov = state.hover == HitTarget::WeatherPill;
+            self.fill_round(wr, 8.0, if hov { theme.card_hover } else { theme.search_bg });
+            self.stroke_round(wr, 8.0, if hov { theme.card_border_hover } else { theme.card_border }, 1.0);
+            if let Some(w) = state.weather.as_ref().filter(|w| w.has_temp()) {
+                self.draw_weather_icon(&self.rt, &self.brush, w.icon(), wr.x + 17.0, wr.y + wr.h * 0.5, &theme);
+                self.draw_text_tnum(
+                    &w.temp_short(),
+                    &self.fmt_btn,
+                    RectF::new(wr.x + 28.0, wr.y, wr.w - 34.0, wr.h),
+                    theme.text_primary,
+                );
+            } else {
+                let lbl = if state.weather_loading { "…" } else { "Set city" };
+                self.draw_text(lbl, &self.fmt_pill, wr, theme.text_muted);
+            }
         }
 
         let draw_hbtn = |r: RectF, btn: HeaderButton, is_close: bool| {
@@ -1500,14 +1640,27 @@ impl Renderer {
             (pill.h * 0.5).min(18.0)
         };
 
-        let (pills, worst) = state
-            .usage
-            .as_ref()
-            .filter(|s| s.online)
-            .map(island_pills)
-            .unwrap_or_else(|| (Vec::new(), BarKind::Share));
+        let (pills, worst) = if state.config.general.show_island_limits {
+            state
+                .usage
+                .as_ref()
+                .filter(|s| s.online)
+                .map(island_pills)
+                .unwrap_or_else(|| (Vec::new(), BarKind::Share))
+        } else {
+            (Vec::new(), BarKind::Share)
+        };
         let age_label = state.usage.as_ref().and_then(|s| fmt_age(s.captured_at));
         let beacon = bar_color(&theme, worst);
+        let bands = compute_island_bands(state, lw);
+        let (time_s, date_s) = local_clock_strings(
+            state.config.general.clock_24h,
+            state.config.general.clock_show_seconds,
+        );
+        let weather_ok = state.weather.as_ref().filter(|w| w.has_temp());
+        let has_clock = state.config.general.show_clock;
+        let has_weather_cfg = state.config.general.show_weather;
+        let media_playing = state.config.general.show_media && state.media.playing;
 
         unsafe {
             let bind_rect = RECT {
@@ -1591,7 +1744,7 @@ impl Renderer {
             }
         }
 
-        let expanded_view = !open && !pills.is_empty() && morph >= 0.68;
+        let expanded_view = !open && morph >= 0.68 && (bands.show_top_bar || bands.show_media || !pills.is_empty());
         let show_compact = !open && morph < 0.35;
 
         let gx = pill.x + if expanded_view { 14.0 } else { 8.0 };
@@ -1610,75 +1763,157 @@ impl Renderer {
         fill_rr(&rt, &brush, RectF::new(gx, gy + g_gap, g_sq, g_sq), g_rad, rgb(96, 165, 250));
         fill_rr(&rt, &brush, RectF::new(gx + g_gap, gy + g_gap, g_sq, g_sq), g_rad, glyph_white);
 
-        if pills.is_empty() && !state.timer.is_active() {
-            let content_x = gx + 17.0;
-            let content_w = (pill.right() - 12.0 - content_x).max(30.0);
-            let label = if state.usage_loading { "Reading…" } else { "LaunchDeck" };
-            self.draw_text_on(
-                &rt,
-                &brush,
-                label,
-                &self.fmt_pill,
-                RectF::new(content_x, pill.y, content_w, pill.h),
-                theme.island_text,
-                false,
-            );
-        } else if expanded_view {
+        if expanded_view {
             let inner_x = pill.x + 14.0;
             let inner_w = (pill.w - 28.0).max(120.0);
 
-            let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
-            let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
-
-            let r1_x = gx + 18.0;
-            let r1_w = (pill.right() - 14.0 - r1_x).max(100.0);
-            if !top_pills.is_empty() {
-                let gap = 12.0;
-                let cw = (r1_w - gap * (top_pills.len() as f32 - 1.0)) / (top_pills.len() as f32);
-                for (i, (short, tag, val, frac, kind)) in top_pills.iter().enumerate() {
-                    let col = bar_color(&theme, *kind);
-                    let cx = r1_x + (i as f32) * (cw + gap);
-                    let text = if tag.is_empty() {
-                        format!("{short} {val}")
+            // Top row: Clock + Date (left) | Weather icon + temp + condition (right)
+            if bands.show_top_bar {
+                let ty = bands.top_y;
+                if has_clock {
+                    let clock_lbl = if state.config.general.show_date {
+                        format!("{time_s}  ·  {date_s}")
                     } else {
-                        format!("{short} {tag} {val}")
+                        time_s.clone()
                     };
-                    let fg = match kind {
-                        BarKind::Critical => theme.text_crit,
-                        BarKind::Warning => theme.text_warn,
-                        BarKind::Ok => theme.island_text,
-                        BarKind::Share => theme.island_muted,
-                    };
-                    self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, pill.y + 6.0, cw, 13.0), fg, true);
-                    let by = pill.y + 21.0;
-                    fill_rr(&rt, &brush, RectF::new(cx, by, cw, 3.5), 1.75, theme.track_bg);
-                    if *frac > 0.005 {
-                        fill_rr(&rt, &brush, RectF::new(cx, by, (cw * *frac).max(3.5), 3.5), 1.75, col);
+                    self.draw_text_on(
+                        &rt,
+                        &brush,
+                        &clock_lbl,
+                        &self.fmt_card_sub,
+                        RectF::new(gx + 18.0, ty, (inner_w * 0.56).max(100.0), 18.0),
+                        theme.island_text,
+                        true,
+                    );
+                }
+                if has_weather_cfg {
+                    let wx_w = 136.0;
+                    let wx_x = pill.right() - 14.0 - wx_w;
+                    if let Some(w) = weather_ok {
+                        self.draw_weather_icon(&rt, &brush, w.icon(), wx_x + 10.0, ty + 9.0, &theme);
+                        let wtxt = format!("{} · {}", w.temp_short(), w.label());
+                        self.draw_text_on(
+                            &rt,
+                            &brush,
+                            &wtxt,
+                            &self.fmt_pill,
+                            RectF::new(wx_x + 22.0, ty, wx_w - 22.0, 18.0),
+                            theme.island_text,
+                            true,
+                        );
+                    } else {
+                        let wtxt = if state.weather_loading {
+                            "Weather…".to_string()
+                        } else {
+                            state
+                                .weather
+                                .as_ref()
+                                .map(|w| w.error.clone())
+                                .filter(|e| !e.is_empty())
+                                .unwrap_or_else(|| "Set city in Settings".into())
+                        };
+                        self.draw_text_on(
+                            &rt,
+                            &brush,
+                            &wtxt,
+                            &self.fmt_pill,
+                            RectF::new(wx_x, ty, wx_w, 18.0),
+                            theme.island_muted,
+                            false,
+                        );
                     }
+                }
+                fill_rr(&rt, &brush, RectF::new(inner_x, ty + 21.0, inner_w, 1.0), 0.5, theme.divider);
+            }
+
+            // Media row: Track — Artist + clickable ⏮ ⏯ ⏭ buttons
+            if bands.show_media {
+                let my = bands.media_y;
+                let tx_x = if bands.show_top_bar { inner_x } else { gx + 18.0 };
+                let btn_left = bands.media_prev.x;
+                let eq_col = if state.media.playing { theme.status_ok } else { theme.island_muted };
+                fill_rr(&rt, &brush, RectF::new(tx_x, my + 10.0, 2.2, 6.0), 1.0, eq_col);
+                fill_rr(&rt, &brush, RectF::new(tx_x + 3.8, my + 6.0, 2.2, 10.0), 1.0, eq_col);
+                fill_rr(&rt, &brush, RectF::new(tx_x + 7.6, my + 8.5, 2.2, 7.5), 1.0, eq_col);
+                let title_w = (btn_left - 8.0 - (tx_x + 15.0)).max(60.0);
+                self.draw_text_on(
+                    &rt,
+                    &brush,
+                    &state.media.display_line(),
+                    &self.fmt_card_sub,
+                    RectF::new(tx_x + 15.0, my + 1.0, title_w, 20.0),
+                    theme.island_text,
+                    false,
+                );
+                for (rect, kind) in [
+                    (bands.media_prev, "prev"),
+                    (bands.media_play, if state.media.playing { "pause" } else { "play" }),
+                    (bands.media_next, "next"),
+                ] {
+                    fill_rr(&rt, &brush, rect, 5.0, with_alpha(theme.island_text, 0.10));
+                    self.draw_media_glyph(&rt, &brush, kind, rect, theme.island_text);
+                }
+                if bands.show_limits {
+                    fill_rr(&rt, &brush, RectF::new(inner_x, my + 24.5, inner_w, 1.0), 0.5, theme.divider);
                 }
             }
 
-            fill_rr(&rt, &brush, RectF::new(inner_x, pill.y + 31.0, inner_w, 1.0), 0.5, theme.divider);
+            // AI Limits section
+            if bands.show_limits && !pills.is_empty() {
+                let ly = bands.limits_y;
+                let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
+                let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
 
-            if !ag_pills.is_empty() {
-                let gap = 8.0;
-                let n = ag_pills.len() as f32;
-                let cw = (inner_w - gap * (n - 1.0)) / n;
-                for (i, (short, _tag, val, frac, kind)) in ag_pills.iter().enumerate() {
-                    let col = bar_color(&theme, *kind);
-                    let cx = inner_x + (i as f32) * (cw + gap);
-                    let text = format!("{short} {val}");
-                    let fg = match kind {
-                        BarKind::Critical => theme.text_crit,
-                        BarKind::Warning => theme.text_warn,
-                        BarKind::Ok => theme.text_ok,
-                        BarKind::Share => theme.island_muted,
-                    };
-                    self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, pill.y + 37.0, cw, 13.0), fg, true);
-                    let by = pill.y + 52.0;
-                    fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, cw - 2.0, 3.5), 1.75, theme.track_bg);
-                    if *frac > 0.005 {
-                        fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, ((cw - 2.0) * *frac).max(3.5), 3.5), 1.75, col);
+                let r1_x = if bands.show_top_bar || bands.show_media { inner_x } else { gx + 18.0 };
+                let r1_w = (pill.right() - 14.0 - r1_x).max(100.0);
+                if !top_pills.is_empty() {
+                    let gap = 12.0;
+                    let cw = (r1_w - gap * (top_pills.len() as f32 - 1.0)) / (top_pills.len() as f32);
+                    for (i, (short, tag, val, frac, kind)) in top_pills.iter().enumerate() {
+                        let col = bar_color(&theme, *kind);
+                        let cx = r1_x + (i as f32) * (cw + gap);
+                        let text = if tag.is_empty() {
+                            format!("{short} {val}")
+                        } else {
+                            format!("{short} {tag} {val}")
+                        };
+                        let fg = match kind {
+                            BarKind::Critical => theme.text_crit,
+                            BarKind::Warning => theme.text_warn,
+                            BarKind::Ok => theme.island_text,
+                            BarKind::Share => theme.island_muted,
+                        };
+                        self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, ly + 2.0, cw, 13.0), fg, true);
+                        let by = ly + 17.0;
+                        fill_rr(&rt, &brush, RectF::new(cx, by, cw, 3.5), 1.75, theme.track_bg);
+                        if *frac > 0.005 {
+                            fill_rr(&rt, &brush, RectF::new(cx, by, (cw * *frac).max(3.5), 3.5), 1.75, col);
+                        }
+                    }
+                }
+
+                fill_rr(&rt, &brush, RectF::new(inner_x, ly + 27.0, inner_w, 1.0), 0.5, theme.divider);
+
+                if !ag_pills.is_empty() {
+                    let gap = 8.0;
+                    let n = ag_pills.len() as f32;
+                    let cw = (inner_w - gap * (n - 1.0)) / n;
+                    for (i, (short, _tag, val, frac, kind)) in ag_pills.iter().enumerate() {
+                        let col = bar_color(&theme, *kind);
+                        let cx = inner_x + (i as f32) * (cw + gap);
+                        let text = format!("{short} {val}");
+                        let fg = match kind {
+                            BarKind::Critical => theme.text_crit,
+                            BarKind::Warning => theme.text_warn,
+                            BarKind::Ok => theme.text_ok,
+                            BarKind::Share => theme.island_muted,
+                        };
+                        self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, ly + 33.0, cw, 13.0), fg, true);
+                        let by = ly + 48.0;
+                        fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, cw - 2.0, 3.5), 1.75, theme.track_bg);
+                        if *frac > 0.005 {
+                            fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, ((cw - 2.0) * *frac).max(3.5), 3.5), 1.75, col);
+                        }
                     }
                 }
             }
@@ -1693,7 +1928,9 @@ impl Renderer {
             if state.usage_loading {
                 footer_parts.push("Updating…".to_string());
             } else if let Some(age) = age_label {
-                footer_parts.push(format!("Updated {age}"));
+                if bands.show_limits {
+                    footer_parts.push(format!("Updated {age}"));
+                }
             }
             footer_parts.push("Click to open".to_string());
             self.draw_text_on(
@@ -1707,9 +1944,9 @@ impl Renderer {
             );
         } else if show_compact || open {
             let mid_y = pill.y + pill.h * 0.5;
-            let mut x_cur = gx + g_tot + 3.0;
+            let mut x_cur = gx + g_tot + 5.0;
             if state.timer.is_active() {
-                let cx = x_cur + 5.5;
+                let cx = x_cur + 5.0;
                 self.draw_ring(
                     &rt,
                     &brush,
@@ -1733,55 +1970,108 @@ impl Renderer {
                     true,
                 );
             } else {
-                let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
-                let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
-                let avail_dots = (top_pills.len() + ag_pills.len()).max(1);
-                let sep_w = if !top_pills.is_empty() && !ag_pills.is_empty() { 4.0 } else { 0.0 };
-                let avail_w = (pill.right() - 7.0 - x_cur - sep_w).max(20.0);
-                let step = (avail_w / avail_dots as f32).min(if use_rings { 8.4 } else { 6.4 });
-                let dot_sz = 4.2f32;
-
-                let draw_ind = |cx_left: f32, frac: f32, kind: BarKind| {
-                    let col = bar_color(&theme, kind);
-                    if use_rings {
-                        self.draw_ring(
-                            &rt,
-                            &brush,
-                            cx_left + step * 0.5,
-                            mid_y,
-                            3.0,
-                            if kind == BarKind::Share { 0.25 } else { frac },
-                            theme.track_bg,
-                            col,
-                            1.35,
-                        );
+                // Optional tiny playing equalizer glyph
+                if media_playing {
+                    let eq = theme.status_ok;
+                    fill_rr(&rt, &brush, RectF::new(x_cur, mid_y - 1.5, 1.8, 4.5), 0.8, eq);
+                    fill_rr(&rt, &brush, RectF::new(x_cur + 2.8, mid_y - 4.0, 1.8, 7.5), 0.8, eq);
+                    fill_rr(&rt, &brush, RectF::new(x_cur + 5.6, mid_y - 2.5, 1.8, 5.5), 0.8, eq);
+                    x_cur += 11.0;
+                }
+                // Optional compact live clock (+ temperature)
+                if has_clock || weather_ok.is_some() {
+                    let mut segs = Vec::new();
+                    if has_clock {
+                        segs.push(time_s.clone());
+                    }
+                    if let Some(w) = weather_ok {
+                        segs.push(w.temp_short());
+                    }
+                    let txt = segs.join(" · ");
+                    let est_w = (txt.chars().count() as f32 * 5.8).max(28.0);
+                    let max_t = if !pills.is_empty() {
+                        (pill.right() - 52.0 - x_cur).max(28.0)
                     } else {
-                        let dx = cx_left + (step - dot_sz) * 0.5;
-                        let dy = mid_y - dot_sz * 0.5;
-                        if kind >= BarKind::Warning {
-                            fill_rr(
+                        (pill.right() - 8.0 - x_cur).max(28.0)
+                    };
+                    let tw = est_w.min(max_t);
+                    self.draw_text_on(
+                        &rt,
+                        &brush,
+                        &txt,
+                        &self.fmt_pill,
+                        RectF::new(x_cur, pill.y, tw, pill.h),
+                        theme.island_text,
+                        true,
+                    );
+                    x_cur += tw + 4.0;
+                    if !pills.is_empty() {
+                        fill_rr(&rt, &brush, RectF::new(x_cur, mid_y - 3.5, 0.9, 7.0), 0.45, theme.divider);
+                        x_cur += 4.5;
+                    }
+                }
+                if !pills.is_empty() {
+                    let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
+                    let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
+                    let avail_dots = (top_pills.len() + ag_pills.len()).max(1);
+                    let sep_w = if !top_pills.is_empty() && !ag_pills.is_empty() { 4.0 } else { 0.0 };
+                    let avail_w = (pill.right() - 7.0 - x_cur - sep_w).max(16.0);
+                    let step = (avail_w / avail_dots as f32).min(if use_rings { 8.4 } else { 6.4 });
+                    let dot_sz = 4.2f32;
+
+                    let draw_ind = |cx_left: f32, frac: f32, kind: BarKind| {
+                        let col = bar_color(&theme, kind);
+                        if use_rings {
+                            self.draw_ring(
                                 &rt,
                                 &brush,
-                                RectF::new(dx - 1.2, dy - 1.2, dot_sz + 2.4, dot_sz + 2.4),
-                                (dot_sz + 2.4) * 0.5,
-                                with_alpha(col, 0.30),
+                                cx_left + step * 0.5,
+                                mid_y,
+                                3.0,
+                                if kind == BarKind::Share { 0.25 } else { frac },
+                                theme.track_bg,
+                                col,
+                                1.35,
                             );
+                        } else {
+                            let dx = cx_left + (step - dot_sz) * 0.5;
+                            let dy = mid_y - dot_sz * 0.5;
+                            if kind >= BarKind::Warning {
+                                fill_rr(
+                                    &rt,
+                                    &brush,
+                                    RectF::new(dx - 1.2, dy - 1.2, dot_sz + 2.4, dot_sz + 2.4),
+                                    (dot_sz + 2.4) * 0.5,
+                                    with_alpha(col, 0.30),
+                                );
+                            }
+                            fill_rr(&rt, &brush, RectF::new(dx, dy, dot_sz, dot_sz), dot_sz * 0.5, col);
                         }
-                        fill_rr(&rt, &brush, RectF::new(dx, dy, dot_sz, dot_sz), dot_sz * 0.5, col);
-                    }
-                };
+                    };
 
-                for p in &top_pills {
-                    draw_ind(x_cur, p.3, p.4);
-                    x_cur += step;
-                }
-                if !top_pills.is_empty() && !ag_pills.is_empty() {
-                    fill_rr(&rt, &brush, RectF::new(x_cur + 1.5, mid_y - 3.0, 0.9, 6.0), 0.45, theme.divider);
-                    x_cur += sep_w;
-                }
-                for p in &ag_pills {
-                    draw_ind(x_cur, p.3, p.4);
-                    x_cur += step;
+                    for p in &top_pills {
+                        draw_ind(x_cur, p.3, p.4);
+                        x_cur += step;
+                    }
+                    if !top_pills.is_empty() && !ag_pills.is_empty() {
+                        fill_rr(&rt, &brush, RectF::new(x_cur + 1.5, mid_y - 3.0, 0.9, 6.0), 0.45, theme.divider);
+                        x_cur += sep_w;
+                    }
+                    for p in &ag_pills {
+                        draw_ind(x_cur, p.3, p.4);
+                        x_cur += step;
+                    }
+                } else if !has_clock && weather_ok.is_none() && !media_playing {
+                    let label = if state.usage_loading { "Reading…" } else { "LaunchDeck" };
+                    self.draw_text_on(
+                        &rt,
+                        &brush,
+                        label,
+                        &self.fmt_pill,
+                        RectF::new(x_cur, pill.y, (pill.right() - 10.0 - x_cur).max(30.0), pill.h),
+                        theme.island_text,
+                        false,
+                    );
                 }
             }
         }

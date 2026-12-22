@@ -7,10 +7,13 @@ use crate::launcher::{
 use crate::shelf::{copy_file_drop_to_clipboard, open_shelf_path};
 use crate::theme::{Theme, THEME_NAMES};
 use crate::usage::preferred_item_names;
-use crate::win_edge::{persist_edge_position_safe, position_edge_safe, stop_pomo_timer_safe};
+use crate::win_edge::{
+    persist_edge_position_safe, position_edge_safe, refresh_media_safe, stop_pomo_timer_safe,
+    sync_clock_timer,
+};
 use crate::win_panel::{hide_panel_safe, launch_item_safe, reload_config_safe, show_panel_safe, toggle_panel_safe};
 use crate::win_shell::{apply_dwm_chrome, is_autostart_enabled, monitor_count, set_autostart, WM_NULL_SAFE};
-use crate::{spawn_usage_fetch, RT};
+use crate::{spawn_usage_fetch, spawn_weather_fetch, RT};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -41,6 +44,11 @@ const CMD_MON_CURSOR: u32 = 1025;
 const CMD_CLIP_TOGGLE: u32 = 1026;
 const CMD_TIMER_STOP: u32 = 1027;
 const CMD_SHELF_CLEAR: u32 = 1028;
+const CMD_TOGGLE_CLOCK: u32 = 1029;
+const CMD_TOGGLE_MEDIA: u32 = 1030;
+const CMD_TOGGLE_WEATHER: u32 = 1031;
+const CMD_TOGGLE_LIMITS: u32 = 1032;
+const CMD_OPEN_SETTINGS: u32 = 1033;
 const CMD_THEME_BASE: u32 = 1100;
 const CMD_MON_IDX_BASE: u32 = 1200;
 
@@ -92,6 +100,8 @@ fn apply_config_mutation(f: impl FnOnce(&mut Config)) {
             }
         }
     }
+    sync_clock_timer();
+    refresh_media_safe();
 }
 
 fn append_appearance_submenu(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, cfg: &Config) {
@@ -162,6 +172,32 @@ fn append_appearance_submenu(hmenu: windows::Win32::UI::WindowsAndMessaging::HME
                 );
             }
         }
+        let _ = AppendMenuW(
+            hmenu,
+            if cfg.general.show_clock { MF_CHECKED } else { MF_UNCHECKED } | MF_STRING,
+            CMD_TOGGLE_CLOCK as usize,
+            w!("Widget: Clock (Hour)"),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            if cfg.general.show_media { MF_CHECKED } else { MF_UNCHECKED } | MF_STRING,
+            CMD_TOGGLE_MEDIA as usize,
+            w!("Widget: Spotify & Media"),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            if cfg.general.show_weather { MF_CHECKED } else { MF_UNCHECKED } | MF_STRING,
+            CMD_TOGGLE_WEATHER as usize,
+            w!("Widget: Weather (Open-Meteo)"),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            if cfg.general.show_island_limits { MF_CHECKED } else { MF_UNCHECKED } | MF_STRING,
+            CMD_TOGGLE_LIMITS as usize,
+            w!("Widget: AI Limit LEDs"),
+        );
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_SETTINGS as usize, w!("Open Settings Page"));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_POPUP, sub.0 as usize, w!("Appearance & Display"));
     }
 }
@@ -187,6 +223,31 @@ fn handle_common_cmd(cmd: u32) -> bool {
         CMD_CLIP_TOGGLE => apply_config_mutation(|cfg| {
             cfg.general.clipboard_history = !cfg.general.clipboard_history;
         }),
+        CMD_TOGGLE_CLOCK => apply_config_mutation(|cfg| {
+            cfg.general.show_clock = !cfg.general.show_clock;
+        }),
+        CMD_TOGGLE_MEDIA => apply_config_mutation(|cfg| {
+            cfg.general.show_media = !cfg.general.show_media;
+        }),
+        CMD_TOGGLE_WEATHER => {
+            apply_config_mutation(|cfg| {
+                cfg.general.show_weather = !cfg.general.show_weather;
+            });
+            spawn_weather_fetch(true);
+        }
+        CMD_TOGGLE_LIMITS => apply_config_mutation(|cfg| {
+            cfg.general.show_island_limits = !cfg.general.show_island_limits;
+        }),
+        CMD_OPEN_SETTINGS => {
+            RT.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if let Some(idx) = rt.state.pages.iter().position(|p| p.id == "__settings__") {
+                        rt.state.set_page(idx);
+                    }
+                }
+            });
+            show_panel_safe();
+        }
         CMD_TIMER_STOP => stop_pomo_timer_safe(),
         CMD_SHELF_CLEAR => {
             let changed = RT.with(|cell| {

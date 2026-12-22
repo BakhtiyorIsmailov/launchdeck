@@ -8,6 +8,7 @@ mod config;
 mod icons;
 mod json;
 mod launcher;
+mod media;
 mod renderer;
 mod shelf;
 mod sqlite;
@@ -15,6 +16,7 @@ mod theme;
 mod timer;
 mod ui;
 mod usage;
+mod weather;
 mod win_edge;
 mod win_menus;
 mod win_panel;
@@ -29,16 +31,18 @@ use crate::renderer::Renderer;
 use crate::theme::Theme;
 use crate::ui::AppState;
 use crate::usage::UsageSnapshot;
-use crate::win_edge::{edge_wnd_proc, position_edge_safe};
+use crate::weather::{fetch_weather, load_weather_cache, WeatherData};
+use crate::win_edge::{edge_wnd_proc, position_edge_safe, refresh_media_safe, sync_clock_timer};
 use crate::win_panel::{panel_wnd_proc, show_panel_safe};
 use crate::win_shell::{
     apply_dwm_chrome, is_autostart_enabled, register_configured_hotkey, register_tray_icon,
     win_event_proc, SetWinEventHook, UnhookWinEvent, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MOVESIZEEND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_USAGE_UPDATED,
+    WM_WEATHER_UPDATED,
 };
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
@@ -62,16 +66,64 @@ pub struct Runtime {
     pub panel_hwnd: HWND,
     pub edge_hwnd: HWND,
     pub app_icon: Option<HICON>,
-    pub toggle_msg: u32,
 }
 
 pub static PENDING_USAGE: Mutex<Option<UsageSnapshot>> = Mutex::new(None);
+pub static PENDING_WEATHER: Mutex<Option<WeatherData>> = Mutex::new(None);
+pub static TOGGLE_MSG_ID: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     pub static RT: RefCell<Option<Runtime>> = const { RefCell::new(None) };
 }
 
 static COLLECTING: AtomicBool = AtomicBool::new(false);
+static WEATHER_FETCHING: AtomicBool = AtomicBool::new(false);
+
+/// Fetches Open-Meteo weather on a short-lived worker thread (only when `show_weather == true`).
+pub fn spawn_weather_fetch(force: bool) {
+    let job = RT.with(|c| {
+        let mut guard = c.borrow_mut();
+        let rt = guard.as_mut()?;
+        if !rt.state.config.general.show_weather {
+            return None;
+        }
+        if WEATHER_FETCHING.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        rt.state.weather_loading = true;
+        let g = &rt.state.config.general;
+        let dir = rt.state.config_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        Some((
+            rt.panel_hwnd.0 as isize,
+            dir,
+            g.weather_city.clone(),
+            g.weather_lat,
+            g.weather_lon,
+            g.weather_unit == "fahrenheit",
+            g.weather_refresh_mins,
+        ))
+    });
+    let Some((hwnd_raw, dir, city, lat, lon, fahr, max_age)) = job else {
+        return;
+    };
+    let _ = std::thread::spawn(move || {
+        let res = fetch_weather(&dir, &city, lat, lon, fahr, force, max_age);
+        if let Some(w) = res {
+            if let Ok(mut slot) = PENDING_WEATHER.lock() {
+                *slot = Some(w);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_WEATHER_UPDATED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        WEATHER_FETCHING.store(false, Ordering::SeqCst);
+    });
+}
 
 /// Refreshes usage on a worker thread; does nothing while one is already running.
 pub fn spawn_usage_fetch(check: Check) {
@@ -113,6 +165,7 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let toggle_msg = RegisterWindowMessageW(w!("LaunchDeck_Toggle_Msg"));
+        TOGGLE_MSG_ID.store(toggle_msg, Ordering::Relaxed);
 
         let _instance_mutex = CreateMutexW(None, false, w!("Local\\LaunchDeck_SingleInstance_Mutex"));
         if windows::Win32::Foundation::GetLastError().0 == 183 {
@@ -211,6 +264,7 @@ fn main() {
         let mut state = AppState::new(config_path, cfg, err);
         if let Some(dir) = state.config_path.parent() {
             state.usage = load_cached_snapshot(&state.config.monitor, dir);
+            state.weather = load_weather_cache(dir);
             state.recompute_layout();
         }
         state
@@ -237,16 +291,18 @@ fn main() {
                 panel_hwnd,
                 edge_hwnd,
                 app_icon,
-                toggle_msg,
             });
         });
 
+        sync_clock_timer();
+        refresh_media_safe();
         position_edge_safe();
         let start_hidden = std::env::args().any(|a| a == "--hidden" || a == "--minimized");
         if !start_hidden {
             show_panel_safe();
         } else {
             spawn_usage_fetch(Check::Passive);
+            spawn_weather_fetch(false);
         }
 
         // Event-driven fullscreen hooks (0.00% idle CPU): foreground switches + window move/size end.

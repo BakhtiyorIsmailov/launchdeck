@@ -2,9 +2,12 @@ use crate::catalog::scan_all_apps;
 use crate::clipboard::ClipboardState;
 use crate::commands::{eval_math, format_math, list_processes, parse_duration_secs};
 use crate::config::{item_exists, Config, EdgePosition, ItemConfig, ItemKind};
+use crate::media::MediaInfo;
 use crate::shelf::ShelfState;
+use crate::theme::THEME_NAMES;
 use crate::timer::FocusTimer;
 use crate::usage::{best_headroom_hint, fleet_banner_text, fmt_age, UsageSnapshot};
+use crate::weather::WeatherData;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -83,6 +86,8 @@ pub enum HitTarget {
     FooterBtn(FooterButton),
     SearchBox,
     ClearSearch,
+    ClockPill,
+    WeatherPill,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +114,8 @@ pub struct PanelLayout {
     pub height: f32,
     pub search_rect: RectF,
     pub clear_search_rect: Option<RectF>,
+    pub clock_pill_rect: Option<RectF>,
+    pub weather_pill_rect: Option<RectF>,
     pub config_btn: RectF,
     pub reload_btn: RectF,
     pub close_btn: RectF,
@@ -160,11 +167,74 @@ pub struct AppState {
     pub shelf: ShelfState,
     pub clipboard: ClipboardState,
     pub timer: FocusTimer,
+    pub media: MediaInfo,
+    pub weather: Option<WeatherData>,
+    pub weather_loading: bool,
     /// `0.0` = compact idle pill, `1.0` = expanded hover card (animated via transient timer).
     pub island_morph: f32,
     pub island_target_expanded: bool,
     pub island_leave_pending: bool,
     pub last_panel_dims: (f32, f32),
+}
+
+/// Shared Dynamic Island geometry so renderer and click hit-testing always match to the pixel.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IslandBands {
+    pub show_top_bar: bool,
+    pub top_y: f32,
+    pub show_media: bool,
+    pub media_y: f32,
+    pub media_prev: RectF,
+    pub media_play: RectF,
+    pub media_next: RectF,
+    pub show_limits: bool,
+    pub limits_y: f32,
+    pub expanded_w: f32,
+    pub expanded_h: f32,
+}
+
+pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
+    let g = &state.config.general;
+    let has_pills = g.show_island_limits
+        && state
+            .usage
+            .as_ref()
+            .is_some_and(|s| s.online && !s.accounts.is_empty());
+    let show_top = g.show_clock || g.show_weather;
+    let show_media = g.show_media && (state.media.active || state.media.has_track());
+    let expanded_w = (if show_top || show_media { 386.0f32 } else { 360.0f32 }).min(max_lw);
+
+    let pad_y = if g.island_style == "notch" { 0.0 } else { 2.0 };
+    let mut y = pad_y + 6.0;
+    let mut b = IslandBands {
+        expanded_w,
+        ..Default::default()
+    };
+    if show_top {
+        b.show_top_bar = true;
+        b.top_y = y;
+        y += 24.0;
+    }
+    if show_media {
+        b.show_media = true;
+        b.media_y = y;
+        let rx = (expanded_w - 3.0) - 12.0; // pill.right() - 12
+        let by = y + 2.0;
+        b.media_next = RectF::new(rx - 22.0, by, 22.0, 20.0);
+        b.media_play = RectF::new(rx - 48.0, by, 24.0, 20.0);
+        b.media_prev = RectF::new(rx - 74.0, by, 22.0, 20.0);
+        y += 28.0;
+    }
+    if has_pills {
+        b.show_limits = true;
+        b.limits_y = y;
+        y += 66.0;
+    }
+    if !show_top && !show_media && !has_pills {
+        y += 26.0;
+    }
+    b.expanded_h = y + 22.0 + if g.island_style == "notch" { 5.0 } else { 7.0 };
+    b
 }
 
 fn action_item(name: String, subtitle: String, target: String, badge: &str, accent: &str, pinned: bool) -> ItemConfig {
@@ -228,6 +298,9 @@ impl AppState {
             shelf,
             clipboard: ClipboardState::default(),
             timer: FocusTimer::default(),
+            media: MediaInfo::default(),
+            weather: None,
+            weather_loading: false,
             island_morph: 0.0,
             island_target_expanded: false,
             island_leave_pending: false,
@@ -366,6 +439,17 @@ impl AppState {
             });
         }
 
+        if self.config.general.show_settings_page {
+            pages.push(VirtualPage {
+                id: "__settings__".to_string(),
+                title: "Settings".to_string(),
+                subtitle: "Click any card to toggle or cycle · Changes save instantly to config.toml".to_string(),
+                icon: "gear".to_string(),
+                accent: "#94A3B8".to_string(),
+                items: self.build_settings_items(),
+            });
+        }
+
         if self.config.general.scan_start_menu && self.config.general.show_all_apps_page {
             pages.push(VirtualPage {
                 id: "__all__".to_string(),
@@ -378,6 +462,58 @@ impl AppState {
         }
 
         self.pages = pages;
+    }
+
+    fn build_settings_items(&self) -> Vec<ItemConfig> {
+        let g = &self.config.general;
+        let onoff = |b: bool| if b { "ON" } else { "OFF" };
+        let acc = |b: bool| if b { "#22C55E" } else { "#64748B" };
+        let mut v = Vec::new();
+        let mut push = |name: &str, sub: String, key: &str, badge: &str, color: &str, sec: &str| {
+            let mut it = action_item(
+                name.to_string(),
+                sub,
+                format!("action:cfg:{key}"),
+                badge,
+                color,
+                false,
+            );
+            it.section = sec.to_string();
+            v.push(it);
+        };
+
+        // Dynamic Island & Widgets
+        push("Clock (Hour)", format!("Status: {} · Shows live time", onoff(g.show_clock)), "show_clock", onoff(g.show_clock), acc(g.show_clock), "Island & Widgets");
+        push("Clock Format", if g.clock_24h { "24-hour (13:45)".into() } else { "12-hour (1:45 PM)".into() }, "clock_24h", if g.clock_24h { "24" } else { "12" }, "#60A5FA", "Island & Widgets");
+        push("Show Date", format!("Status: {} · Date in hover card", onoff(g.show_date)), "show_date", onoff(g.show_date), acc(g.show_date), "Island & Widgets");
+        push("Show Seconds", format!("Status: {} · 1s clock tick", onoff(g.clock_show_seconds)), "clock_show_seconds", onoff(g.clock_show_seconds), acc(g.clock_show_seconds), "Island & Widgets");
+        push("Spotify & Media", format!("Status: {} · Prev / Play / Next", onoff(g.show_media)), "show_media", onoff(g.show_media), acc(g.show_media), "Island & Widgets");
+        push("Weather", format!("Status: {} · Open-Meteo HTTPS", onoff(g.show_weather)), "show_weather", onoff(g.show_weather), acc(g.show_weather), "Island & Widgets");
+        push("Weather Units", if g.weather_unit == "fahrenheit" { "Fahrenheit (°F)".into() } else { "Celsius (°C)".into() }, "weather_unit", if g.weather_unit == "fahrenheit" { "°F" } else { "°C" }, "#38BDF8", "Island & Widgets");
+        let city_sub = if g.weather_city.trim().is_empty() {
+            "Not set · Type: city London".to_string()
+        } else {
+            format!("{} · Type: city <name> to change", g.weather_city)
+        };
+        push("Weather City", city_sub, "weather_refresh", "CT", "#38BDF8", "Island & Widgets");
+        push("AI Limit LEDs", format!("Status: {} · Quotas in Island", onoff(g.show_island_limits)), "show_island_limits", onoff(g.show_island_limits), acc(g.show_island_limits), "Island & Widgets");
+
+        // Appearance & Display
+        let theme_label = THEME_NAMES
+            .iter()
+            .find(|(id, _)| *id == g.theme.as_str())
+            .map(|(_, lbl)| *lbl)
+            .unwrap_or("Obsidian (Default)");
+        push("Theme", format!("{theme_label} · Click to cycle"), "theme", "TH", "#A78BFA", "Appearance & Behavior");
+        push("Island Style", if g.island_style == "notch" { "Flush Notch (y=0)".into() } else { "Floating Pill".into() }, "island_style", if g.island_style == "notch" { "NC" } else { "PL" }, "#60A5FA", "Appearance & Behavior");
+        push("Indicators", if g.island_indicator == "rings" { "Progress Rings".into() } else { "Status Dots".into() }, "island_indicator", if g.island_indicator == "rings" { "RG" } else { "DT" }, "#60A5FA", "Appearance & Behavior");
+        push("Island Monitor", format!("Current: {} · Click to cycle", g.island_monitor), "island_monitor", "MN", "#94A3B8", "Appearance & Behavior");
+        push("Hover Animation", if g.island_anim_ms > 0 { format!("{} ms ease-out", g.island_anim_ms) } else { "Instant (Off)".into() }, "island_anim_ms", if g.island_anim_ms > 0 { "ON" } else { "OFF" }, acc(g.island_anim_ms > 0), "Appearance & Behavior");
+        push("Clipboard History", format!("Status: {} · Memory-only", onoff(g.clipboard_history)), "clipboard_history", onoff(g.clipboard_history), acc(g.clipboard_history), "Appearance & Behavior");
+        push("Trim RAM on Hide", format!("Status: {} · Shrinks idle WS", onoff(g.trim_ram_on_hide)), "trim_ram_on_hide", onoff(g.trim_ram_on_hide), acc(g.trim_ram_on_hide), "Appearance & Behavior");
+        push("Index Store (UWP)", format!("Status: {} · Rescans apps", onoff(g.scan_uwp_apps)), "scan_uwp_apps", onoff(g.scan_uwp_apps), acc(g.scan_uwp_apps), "Appearance & Behavior");
+        push("Edit config.toml", "Open full config in editor".into(), "edit_config", "CF", "#F59E0B", "Appearance & Behavior");
+        v
     }
 
     pub fn rebuild_displayed(&mut self) {
@@ -466,6 +602,43 @@ impl AppState {
                     false,
                 ));
             }
+        } else if let Some(city) = raw_q.strip_prefix("city ") {
+            let city = city.trim();
+            if !city.is_empty() {
+                items.push(action_item(
+                    format!("Set weather city: {city}"),
+                    "Enables Weather via Open-Meteo & fetches now".to_string(),
+                    format!("action:city:{city}"),
+                    "WX",
+                    "#38BDF8",
+                    false,
+                ));
+            }
+        } else if q == "media" || q == "spotify" {
+            items.push(action_item(
+                "Play / Pause Media".to_string(),
+                self.media.display_line(),
+                "action:media:toggle".to_string(),
+                "⏯",
+                "#22C55E",
+                false,
+            ));
+            items.push(action_item(
+                "Next Track".to_string(),
+                "Skip forward".to_string(),
+                "action:media:next".to_string(),
+                "⏭",
+                "#60A5FA",
+                false,
+            ));
+            items.push(action_item(
+                "Previous Track".to_string(),
+                "Skip back".to_string(),
+                "action:media:prev".to_string(),
+                "⏮",
+                "#60A5FA",
+                false,
+            ));
         } else if let Some(filt) = raw_q.strip_prefix("kill ") {
             for (pid, name) in list_processes(filt, 24) {
                 items.push(action_item(
@@ -579,8 +752,32 @@ impl AppState {
         let reload_btn = RectF::new(close_btn.x - 36.0, 15.0, 30.0, 30.0);
         let config_btn = RectF::new(reload_btn.x - 36.0, 15.0, 30.0, 30.0);
 
+        let mut right_edge = config_btn.x - 10.0;
+        let weather_pill_rect = if self.config.general.show_weather {
+            let ww = 84.0;
+            let wr = RectF::new(right_edge - ww, 14.0, ww, 34.0);
+            right_edge = wr.x - 6.0;
+            Some(wr)
+        } else {
+            None
+        };
+        let clock_pill_rect = if self.config.general.show_clock {
+            let cw = if self.config.general.clock_show_seconds {
+                86.0
+            } else if !self.config.general.clock_24h {
+                78.0
+            } else {
+                60.0
+            };
+            let cr = RectF::new(right_edge - cw, 14.0, cw, 34.0);
+            right_edge = cr.x - 8.0;
+            Some(cr)
+        } else {
+            None
+        };
+
         let search_x = SIDEBAR_W + 18.0;
-        let search_w = (config_btn.x - 14.0 - search_x).max(200.0);
+        let search_w = (right_edge - 4.0 - search_x).max(160.0);
         let search_rect = RectF::new(search_x, 14.0, search_w, 34.0);
         let clear_search_rect = if !self.search_query.is_empty() {
             Some(RectF::new(search_rect.right() - 28.0, search_rect.y + 5.0, 24.0, 24.0))
@@ -717,7 +914,7 @@ impl AppState {
         if searching {
             sections.push(SectionLayout {
                 title: format!(
-                    "Results ({}) · Prefixes: = math · > cmd · ? web · t 25m · kill",
+                    "Results ({}) · = math · > cmd · ? web · t 25m · city · kill",
                     self.displayed_items.len()
                 ),
                 y: cur_y,
@@ -803,6 +1000,8 @@ impl AppState {
             height: h,
             search_rect,
             clear_search_rect,
+            clock_pill_rect,
+            weather_pill_rect,
             config_btn,
             reload_btn,
             close_btn,
@@ -826,6 +1025,16 @@ impl AppState {
         if let Some(clr) = self.layout.clear_search_rect {
             if clr.contains(lx, ly) {
                 return HitTarget::ClearSearch;
+            }
+        }
+        if let Some(wr) = self.layout.weather_pill_rect {
+            if wr.contains(lx, ly) {
+                return HitTarget::WeatherPill;
+            }
+        }
+        if let Some(cr) = self.layout.clock_pill_rect {
+            if cr.contains(lx, ly) {
+                return HitTarget::ClockPill;
             }
         }
         if self.layout.close_btn.contains(lx, ly) {
