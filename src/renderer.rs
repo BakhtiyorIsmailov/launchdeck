@@ -631,9 +631,9 @@ impl Renderer {
                     RectF::new(x0 + hw - 58.0, rect.y + 5.5, 58.0, 13.0),
                     theme.text_muted,
                 );
-                let val_w = 40.0;
+                let val_w = 74.0;
                 let bx = x0 + 21.0;
-                let bw = (hw - 21.0 - val_w - 6.0).max(18.0);
+                let bw = (hw - 21.0 - val_w - 6.0).max(20.0);
                 for (wlbl, wu, y) in [("5H", w5, rect.y + 21.5), ("7D", w7, rect.y + 36.0)] {
                     self.draw_text(
                         wlbl,
@@ -666,7 +666,12 @@ impl Renderer {
                             BarKind::Ok => rgb(134, 239, 172),
                             BarKind::Share => theme.text_secondary,
                         };
-                        (crate::usage::fmt_pct(left), col)
+                        let pct_str = crate::usage::fmt_pct(left);
+                        let label = match crate::usage::time_until_short(wu.reset_at) {
+                            Some(wait) => format!("{pct_str} · {wait}"),
+                            None => pct_str,
+                        };
+                        (label, col)
                     } else {
                         ("—".to_string(), theme.text_muted)
                     };

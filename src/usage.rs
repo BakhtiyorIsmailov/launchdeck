@@ -237,6 +237,22 @@ pub const fn civil_from_days(z: i64) -> (i64, i64, i64) {
 const _: () = assert!(matches!(civil_from_days(20807), (2026, 12, 20)));
 
 /// Time left until an epoch-second timestamp; `None` if past or unknown.
+pub fn time_until_short(at: i64) -> Option<String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let mins = (at - now) / 60;
+    if at <= now {
+        None
+    } else if mins >= 1_440 {
+        let d = mins / 1_440;
+        let h = (mins % 1_440) / 60;
+        if h > 0 { Some(format!("{d}d{h}h")) } else { Some(format!("{d}d")) }
+    } else if mins >= 60 {
+        Some(format!("{}h", mins / 60))
+    } else {
+        Some(format!("{}m", mins.max(1)))
+    }
+}
+
 fn time_until(at: i64) -> Option<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     let mins = (at - now) / 60;
