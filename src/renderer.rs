@@ -1053,6 +1053,7 @@ impl Renderer {
             "claude" => "#D97757",
             "codex" => "#10A37F",
             "antigravity" => "#7C5CFF",
+            "deepai" => "#06B6D4",
             "opencode" => "#60A5FA",
             _ => "#94A3B8",
         };

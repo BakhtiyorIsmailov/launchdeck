@@ -32,6 +32,7 @@ pub fn collect_today_sessions(accounts: &[&MonitorAccount], offset_secs: i64, no
             "antigravity" => scan_antigravity(&root, &acc.label, &utc_iso),
             "claude" => scan_claude(&root, &acc.label, midnight_utc),
             "codex" => scan_codex(&root, &acc.label, midnight_utc),
+            "deepai" => scan_deepai(&root, &acc.label, midnight_utc),
             "opencode" => scan_opencode(&root, &acc.label, midnight_ms),
             _ => Vec::new(),
         };
@@ -53,6 +54,7 @@ pub fn session_badge(provider: &str, agent_label: &str) -> String {
     match provider {
         "claude" => "CL".to_string(),
         "codex" => "CX".to_string(),
+        "deepai" => "DA".to_string(),
         "opencode" => "OC".to_string(),
         "antigravity" => {
             if let Some(digit) = base.chars().last().filter(|c| c.is_ascii_digit()) {
@@ -383,6 +385,97 @@ fn scan_codex(sessions_dir: &Path, label: &str, midnight_utc: i64) -> Vec<AgentS
             updated_at,
         });
     });
+    out
+}
+
+fn scan_deepai(sessions_dir: &Path, label: &str, midnight_utc: i64) -> Vec<AgentSession> {
+    let Ok(ws_entries) = std::fs::read_dir(sessions_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(i64, PathBuf, String)> = Vec::new();
+    for ws_dir in ws_entries.flatten() {
+        let ppath = ws_dir.path();
+        if !ppath.is_dir() {
+            continue;
+        }
+        let slug = ppath
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim_matches('-')
+            .to_string();
+        let Ok(files) = std::fs::read_dir(&ppath) else { continue };
+        for ent in files.flatten() {
+            let fp = ent.path();
+            if !fp.is_file() || fp.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(meta) = ent.metadata() else { continue };
+            if meta.len() == 0 {
+                continue;
+            }
+            let Ok(mt) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .ok_or(())
+            else {
+                continue;
+            };
+            if mt >= midnight_utc {
+                candidates.push((mt, fp, slug.clone()));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.truncate(MAX_PER_ACCOUNT);
+
+    let mut out = Vec::new();
+    for (mt, fp, slug) in candidates {
+        let mut session_name = String::new();
+        let mut cwd = String::new();
+        for line in read_head_tail(&fp) {
+            if !line.contains("\"session_info\"") && !line.contains("\"cwd\"") {
+                continue;
+            }
+            let Some(j) = parse_json(&line) else { continue };
+            match j.get("type").and_then(Json::as_str) {
+                Some("session_info") => {
+                    if let Some(v) = j.get("name").and_then(Json::as_str).filter(|s| !s.trim().is_empty()) {
+                        session_name = v.to_string();
+                    }
+                }
+                Some("session") => {
+                    if cwd.is_empty() {
+                        if let Some(v) = j.get("cwd").and_then(Json::as_str).filter(|s| !s.trim().is_empty()) {
+                            cwd = v.to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ws = if !cwd.is_empty() {
+            basename_clean(&cwd)
+        } else {
+            slug.rsplit('-').next().unwrap_or("").to_string()
+        };
+        let chosen = if !session_name.is_empty() {
+            session_name
+        } else if !ws.is_empty() {
+            ws.clone()
+        } else {
+            continue;
+        };
+        out.push(AgentSession {
+            title: clean_title(&chosen),
+            agent_label: label.to_string(),
+            provider: "deepai".to_string(),
+            workspace: ws,
+            updated_at: mt,
+        });
+    }
     out
 }
 
