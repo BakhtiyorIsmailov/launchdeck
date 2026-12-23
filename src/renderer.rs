@@ -935,8 +935,9 @@ impl Renderer {
         }
         self.stroke_round(rect, 8.0, border, if hovered { 1.3 } else { 1.0 });
 
+        let is_deepai = acc.provider == "deepai";
         let idle = acc.five_hour.total_tokens <= 0.0 && acc.weekly.total_tokens <= 0.0;
-        let note_w = if idle && acc.monthly_tokens > 0.0 { 78.0 } else { 0.0 };
+        let note_w = if is_deepai || (idle && acc.monthly_tokens > 0.0) { 82.0 } else { 0.0 };
         let title_w = if acc.split_pools.is_some() {
             (rect.w * 0.5 - 66.0).max(60.0)
         } else {
@@ -948,7 +949,14 @@ impl Renderer {
             RectF::new(rect.x + 12.0, rect.y + 3.5, title_w, 18.0),
             theme.text_primary,
         );
-        if note_w > 0.0 {
+        if is_deepai {
+            self.draw_text(
+                "Daily Theos",
+                &self.fmt_card_sub,
+                RectF::new(rect.right() - note_w - 10.0, rect.y + 5.0, note_w, 15.0),
+                theme.text_muted,
+            );
+        } else if note_w > 0.0 {
             self.draw_text_tnum(
                 &format!("30D {}", fmt_tokens(acc.monthly_tokens)),
                 &self.fmt_card_sub,
@@ -1028,14 +1036,31 @@ impl Renderer {
         let value_w = 152.0;
         let bar_x = rect.x + 38.0;
         let bar_w = (rect.w - 38.0 - value_w - 20.0).max(20.0);
-        for (label, bar, y) in [("5H", &five, rect.y + 21.5), ("7D", &week, rect.y + 36.0)] {
+        let rows: [(&str, crate::usage::UsageDisplay, f32); 2] = if is_deepai {
+            let s1 = if snap.total_1d > 0.0 { (acc.daily_tokens / snap.total_1d * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+            let s30 = if snap.total_30d > 0.0 { (acc.monthly_tokens / snap.total_30d * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+            let d1 = crate::usage::UsageDisplay {
+                text: if acc.daily_tokens > 0.0 { format!("{} · {} shr", fmt_tokens(acc.daily_tokens), fmt_pct(s1)) } else { "0 tok today".to_string() },
+                bar_frac: (s1 / 100.0) as f32,
+                bar_kind: BarKind::Share,
+            };
+            let d30 = crate::usage::UsageDisplay {
+                text: if acc.monthly_tokens > 0.0 { format!("{} · {} shr", fmt_tokens(acc.monthly_tokens), fmt_pct(s30)) } else { "0 tok".to_string() },
+                bar_frac: (s30 / 100.0) as f32,
+                bar_kind: BarKind::Share,
+            };
+            [("24H", d1, rect.y + 21.5), ("30D", d30, rect.y + 36.0)]
+        } else {
+            [("5H", five, rect.y + 21.5), ("7D", week, rect.y + 36.0)]
+        };
+        for (label, bar, y) in &rows {
             self.draw_text(
                 label,
                 &self.fmt_card_sub,
-                RectF::new(rect.x + 12.0, y, 24.0, 15.0),
+                RectF::new(rect.x + 12.0, *y, 26.0, 15.0),
                 theme.text_muted,
             );
-            let track = RectF::new(bar_x, y + 5.5, bar_w, 5.0);
+            let track = RectF::new(bar_x, *y + 5.5, bar_w, 5.0);
             self.fill_round(track, 2.5, theme.track_bg);
             if bar.bar_frac > 0.005 {
                 self.fill_round(
@@ -1047,7 +1072,7 @@ impl Renderer {
             self.draw_text_tnum(
                 &bar.text,
                 &self.fmt_card_sub,
-                RectF::new(bar_x + bar_w + 8.0, y, value_w, 15.0),
+                RectF::new(bar_x + bar_w + 8.0, *y, value_w, 15.0),
                 status_text_color(theme, bar.bar_kind),
             );
         }
@@ -2124,15 +2149,78 @@ impl Renderer {
                         theme.island_muted,
                         false,
                     );
-                    if bands.show_news || bands.show_limits {
+                    if bands.show_limits || bands.show_news {
                         fill_rr(&rt, &brush, RectF::new(inner_x, rr.bottom() + 1.5, inner_w, 1.0), 0.5, theme.divider);
                     }
                 }
             }
 
-            // News headline marquee row (opt-in RSS — smoothly cycles all headlines; click opens the article under cursor)
+            // AI Limits section
+            if bands.show_limits && !pills.is_empty() {
+                let ly = bands.limits_y;
+                let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
+                let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
+
+                let r1_x = if bands.show_top_bar || bands.show_media { inner_x } else { gx + 18.0 };
+                let r1_w = (pill.right() - 14.0 - r1_x).max(100.0);
+                if !top_pills.is_empty() {
+                    let gap = 12.0;
+                    let cw = (r1_w - gap * (top_pills.len() as f32 - 1.0)) / (top_pills.len() as f32);
+                    for (i, (short, tag, val, frac, kind)) in top_pills.iter().enumerate() {
+                        let col = bar_color(&theme, *kind);
+                        let cx = r1_x + (i as f32) * (cw + gap);
+                        let text = if tag.is_empty() {
+                            format!("{short} {val}")
+                        } else {
+                            format!("{short} {tag} {val}")
+                        };
+                        let fg = match kind {
+                            BarKind::Critical => theme.text_crit,
+                            BarKind::Warning => theme.text_warn,
+                            BarKind::Ok => theme.island_text,
+                            BarKind::Share => theme.island_muted,
+                        };
+                        self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, ly + 2.0, cw, 13.0), fg, true);
+                        let by = ly + 17.0;
+                        fill_rr(&rt, &brush, RectF::new(cx, by, cw, 3.5), 1.75, theme.track_bg);
+                        if *frac > 0.005 {
+                            fill_rr(&rt, &brush, RectF::new(cx, by, (cw * *frac).max(3.5), 3.5), 1.75, col);
+                        }
+                    }
+                }
+
+                fill_rr(&rt, &brush, RectF::new(inner_x, ly + 27.0, inner_w, 1.0), 0.5, theme.divider);
+
+                if !ag_pills.is_empty() {
+                    let gap = 8.0;
+                    let n = ag_pills.len() as f32;
+                    let cw = (inner_w - gap * (n - 1.0)) / n;
+                    for (i, (short, _tag, val, frac, kind)) in ag_pills.iter().enumerate() {
+                        let col = bar_color(&theme, *kind);
+                        let cx = inner_x + (i as f32) * (cw + gap);
+                        let text = format!("{short} {val}");
+                        let fg = match kind {
+                            BarKind::Critical => theme.text_crit,
+                            BarKind::Warning => theme.text_warn,
+                            BarKind::Ok => theme.text_ok,
+                            BarKind::Share => theme.island_muted,
+                        };
+                        self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, ly + 33.0, cw, 13.0), fg, true);
+                        let by = ly + 48.0;
+                        fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, cw - 2.0, 3.5), 1.75, theme.track_bg);
+                        if *frac > 0.005 {
+                            fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, ((cw - 2.0) * *frac).max(3.5), 3.5), 1.75, col);
+                        }
+                    }
+                }
+            }
+
+            // News headline marquee row at the bottom (above footer)
             if bands.show_news {
                 let nr = bands.news_rect;
+                if bands.show_limits {
+                    fill_rr(&rt, &brush, RectF::new(inner_x, nr.y - 4.0, inner_w, 1.0), 0.5, theme.divider);
+                }
                 let tag = RectF::new(nr.x, nr.y + 3.0, 22.0, 13.0);
                 fill_rr(&rt, &brush, tag, 3.5, with_alpha(rgb(6, 182, 212), 0.28));
                 self.draw_text_on(&rt, &brush, "NW", &self.fmt_pill, tag, rgb(103, 232, 249), false);
@@ -2202,69 +2290,6 @@ impl Renderer {
                     }
                 } else {
                     self.draw_text_on(&rt, &brush, "Click to load headlines", &self.fmt_card_sub, text_area, theme.island_muted, false);
-                }
-                if bands.show_limits {
-                    fill_rr(&rt, &brush, RectF::new(inner_x, nr.bottom() + 1.5, inner_w, 1.0), 0.5, theme.divider);
-                }
-            }
-
-            // AI Limits section
-            if bands.show_limits && !pills.is_empty() {
-                let ly = bands.limits_y;
-                let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
-                let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
-
-                let r1_x = if bands.show_top_bar || bands.show_media { inner_x } else { gx + 18.0 };
-                let r1_w = (pill.right() - 14.0 - r1_x).max(100.0);
-                if !top_pills.is_empty() {
-                    let gap = 12.0;
-                    let cw = (r1_w - gap * (top_pills.len() as f32 - 1.0)) / (top_pills.len() as f32);
-                    for (i, (short, tag, val, frac, kind)) in top_pills.iter().enumerate() {
-                        let col = bar_color(&theme, *kind);
-                        let cx = r1_x + (i as f32) * (cw + gap);
-                        let text = if tag.is_empty() {
-                            format!("{short} {val}")
-                        } else {
-                            format!("{short} {tag} {val}")
-                        };
-                        let fg = match kind {
-                            BarKind::Critical => theme.text_crit,
-                            BarKind::Warning => theme.text_warn,
-                            BarKind::Ok => theme.island_text,
-                            BarKind::Share => theme.island_muted,
-                        };
-                        self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, ly + 2.0, cw, 13.0), fg, true);
-                        let by = ly + 17.0;
-                        fill_rr(&rt, &brush, RectF::new(cx, by, cw, 3.5), 1.75, theme.track_bg);
-                        if *frac > 0.005 {
-                            fill_rr(&rt, &brush, RectF::new(cx, by, (cw * *frac).max(3.5), 3.5), 1.75, col);
-                        }
-                    }
-                }
-
-                fill_rr(&rt, &brush, RectF::new(inner_x, ly + 27.0, inner_w, 1.0), 0.5, theme.divider);
-
-                if !ag_pills.is_empty() {
-                    let gap = 8.0;
-                    let n = ag_pills.len() as f32;
-                    let cw = (inner_w - gap * (n - 1.0)) / n;
-                    for (i, (short, _tag, val, frac, kind)) in ag_pills.iter().enumerate() {
-                        let col = bar_color(&theme, *kind);
-                        let cx = inner_x + (i as f32) * (cw + gap);
-                        let text = format!("{short} {val}");
-                        let fg = match kind {
-                            BarKind::Critical => theme.text_crit,
-                            BarKind::Warning => theme.text_warn,
-                            BarKind::Ok => theme.text_ok,
-                            BarKind::Share => theme.island_muted,
-                        };
-                        self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, ly + 33.0, cw, 13.0), fg, true);
-                        let by = ly + 48.0;
-                        fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, cw - 2.0, 3.5), 1.75, theme.track_bg);
-                        if *frac > 0.005 {
-                            fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, ((cw - 2.0) * *frac).max(3.5), 3.5), 1.75, col);
-                        }
-                    }
                 }
             }
 

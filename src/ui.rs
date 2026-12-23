@@ -249,15 +249,18 @@ pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
         b.reminder_rect = RectF::new(14.0, y, (expanded_w - 28.0).max(120.0), 19.0);
         y += 22.0;
     }
-    if show_news {
-        b.show_news = true;
-        b.news_rect = RectF::new(14.0, y, (expanded_w - 28.0).max(120.0), 19.0);
-        y += 22.0;
-    }
     if has_pills {
         b.show_limits = true;
         b.limits_y = y;
-        y += 66.0;
+        y += 62.0;
+    }
+    if show_news {
+        if has_pills || show_top || show_media || show_reminder {
+            y += 4.0;
+        }
+        b.show_news = true;
+        b.news_rect = RectF::new(14.0, y, (expanded_w - 28.0).max(120.0), 19.0);
+        y += 24.0;
     }
     if !show_top && !show_media && !show_reminder && !show_news && !has_pills {
         y += 26.0;

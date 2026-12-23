@@ -200,6 +200,20 @@ impl AccountUsage {
             }
         }
 
+        // DeepAI Code uses a daily Theos balance (tracked server-side, not 5H/7D quotas).
+        if self.provider == "deepai" {
+            let text = if self.daily_tokens > 0.0 || self.monthly_tokens > 0.0 {
+                format!("24H {} · 30D {}", fmt_tokens(self.daily_tokens), fmt_tokens(self.monthly_tokens))
+            } else {
+                "24H 0 tok (idle)".to_string()
+            };
+            return UsageDisplay {
+                text,
+                bar_frac: (w5.global_share_pct.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0) as f32,
+                bar_kind: BarKind::Share,
+            };
+        }
+
         // Uncapped local account: show honest token usage & fleet share % (never invent a quota limit).
         let share = w5.global_share_pct.unwrap_or(0.0).clamp(0.0, 100.0);
         let text = if tok5 > 0.0 {
