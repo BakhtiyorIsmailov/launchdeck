@@ -6,6 +6,7 @@ use crate::ui::{
     compute_island_bands, AppState, FooterButton, HeaderButton, HitTarget, RectF, FOOTER_H,
     HEADER_H, SIDEBAR_W,
 };
+use crate::news::NewsItem;
 use crate::sessions::session_badge;
 use crate::usage::{
     fmt_age, fmt_pct, fmt_tokens, island_pills, match_account_for_item, time_until_short_at,
@@ -34,8 +35,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -72,6 +73,10 @@ pub struct Renderer {
     island_w: i32,
     island_h: i32,
     pub icons: IconCache,
+    ticker_cache_key: i64,
+    ticker_joined: String,
+    ticker_loop_w: f32,
+    ticker_spans: Vec<(f32, f32, usize)>,
 }
 
 fn bar_color(theme: &Theme, kind: BarKind) -> D2D1_COLOR_F {
@@ -237,6 +242,10 @@ impl Renderer {
                 island_w: 0,
                 island_h: 0,
                 icons: IconCache::default(),
+                ticker_cache_key: -1,
+                ticker_joined: String::new(),
+                ticker_loop_w: 0.0,
+                ticker_spans: Vec::new(),
             })
         }
     }
@@ -1717,6 +1726,70 @@ impl Renderer {
         }
     }
 
+    fn measure_w(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, fmt, 20_000.0, 24.0)
+            else {
+                return (text.chars().count() as f32) * 6.0;
+            };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace.max(m.width)
+            } else {
+                (text.chars().count() as f32) * 6.0
+            }
+        }
+    }
+
+    /// Lazily builds and caches the pixel-measured horizontal news marquee tape.
+    fn ensure_ticker(&mut self, fetched_at: i64, items: &[NewsItem]) {
+        let key = fetched_at.wrapping_mul(31).wrapping_add(items.len() as i64);
+        if self.ticker_cache_key == key && !self.ticker_joined.is_empty() {
+            return;
+        }
+        const SEP: &str = "     ·     ";
+        let sep_w = self.measure_w(SEP, &self.fmt_card_sub);
+        let mut joined = String::new();
+        let mut spans = Vec::with_capacity(items.len());
+        let mut x = 0.0f32;
+        for (idx, it) in items.iter().enumerate() {
+            let tw = self.measure_w(&it.title, &self.fmt_card_sub);
+            joined.push_str(&it.title);
+            joined.push_str(SEP);
+            spans.push((x, x + tw + sep_w, idx));
+            x += tw + sep_w;
+        }
+        self.ticker_cache_key = key;
+        self.ticker_joined = joined;
+        self.ticker_loop_w = x.max(1.0);
+        self.ticker_spans = spans;
+    }
+
+    /// Returns the URL of the scrolling headline currently positioned at `local_x` inside the ticker track.
+    pub fn news_url_at(&mut self, fetched_at: i64, items: &[NewsItem], scroll_px: f32, local_x: f32) -> Option<String> {
+        if items.is_empty() {
+            return None;
+        }
+        self.ensure_ticker(fetched_at, items);
+        let pos = (scroll_px + local_x.max(0.0)).rem_euclid(self.ticker_loop_w);
+        let idx = self
+            .ticker_spans
+            .iter()
+            .find(|(s, e, _)| pos >= *s && pos < *e)
+            .map(|(_, _, i)| *i)
+            .unwrap_or(0);
+        items
+            .get(idx)
+            .map(|it| it.url.clone())
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+    }
+
     /// Renders the Dynamic Island capsule or flush Notch Dock using `UpdateLayeredWindow`.
     /// When animating, draws a morphing pill centered inside the fixed backing DIB.
     pub fn render_island_layered(
@@ -1887,53 +1960,68 @@ impl Renderer {
             let inner_x = pill.x + 14.0;
             let inner_w = (pill.w - 28.0).max(120.0);
 
-            // Top row: Clock + Date (left) | Weather icon + temp + condition (right)
+            // Top row: Clock + Date (left) | Battery % (laptops) | City · Temp · Condition (right)
             if bands.show_top_bar {
                 let ty = bands.top_y;
+                let mut clock_end_x = gx + 18.0;
                 if has_clock {
                     let clock_lbl = if state.config.general.show_date {
                         format!("{time_s}  ·  {date_s}")
                     } else {
                         time_s.clone()
                     };
+                    let cw = self.measure_w(&clock_lbl, &self.fmt_card_sub).min(156.0);
                     self.draw_text_on(
                         &rt,
                         &brush,
                         &clock_lbl,
                         &self.fmt_card_sub,
-                        RectF::new(gx + 18.0, ty, (inner_w * 0.56).max(100.0), 18.0),
+                        RectF::new(gx + 18.0, ty, cw + 4.0, 18.0),
                         theme.island_text,
                         true,
                     );
+                    clock_end_x = gx + 18.0 + cw + 8.0;
                 }
+                let right_edge = pill.right() - 14.0;
+                let mut wx_left_x = right_edge;
                 if has_weather_cfg {
-                    let wx_w = 138.0;
-                    let wx_x = pill.right() - 14.0 - wx_w;
                     if let Some(w) = weather_ok {
-                        self.draw_weather_icon(&rt, &brush, w.icon(), wx_x + 9.0, ty + 9.0, body_col);
-                        let wtxt = format!("{} · {}", w.temp_short(), w.label());
+                        let city_short: String = w.city.trim().chars().take(12).collect();
+                        let wtxt = if !city_short.is_empty() {
+                            format!("{city_short} · {} · {}", w.temp_short(), w.label())
+                        } else {
+                            format!("{} · {}", w.temp_short(), w.label())
+                        };
+                        let max_tw = (right_edge - clock_end_x - 24.0).clamp(48.0, 176.0);
+                        let tw = self.measure_w(&wtxt, &self.fmt_card_sub).min(max_tw);
+                        let tx = right_edge - tw;
+                        let icon_cx = tx - 10.0;
+                        self.draw_weather_icon(&rt, &brush, w.icon(), icon_cx, ty + 9.0, body_col);
                         self.draw_text_on(
                             &rt,
                             &brush,
                             &wtxt,
                             &self.fmt_card_sub,
-                            RectF::new(wx_x + 21.0, ty, wx_w - 21.0, 18.0),
+                            RectF::new(tx, ty, tw + 2.0, 18.0),
                             theme.island_text,
                             true,
                         );
+                        wx_left_x = icon_cx - 10.0;
                     } else {
+                        let wx_w = 110.0;
+                        let wx_x = right_edge - wx_w;
                         let wtxt = if state.weather_loading {
                             "Weather…".to_string()
                         } else if let Some(err) = state.weather.as_ref().map(|w| w.error.as_str()).filter(|e| !e.is_empty()) {
                             if err.to_ascii_lowercase().contains("not found") {
                                 "City not found".to_string()
-                            } else if err.chars().count() > 20 {
-                                format!("{}…", err.chars().take(19).collect::<String>())
+                            } else if err.chars().count() > 16 {
+                                format!("{}…", err.chars().take(15).collect::<String>())
                             } else {
                                 err.to_string()
                             }
                         } else {
-                            "Set city in Settings".into()
+                            "Set city".into()
                         };
                         self.draw_text_on(
                             &rt,
@@ -1943,6 +2031,35 @@ impl Renderer {
                             RectF::new(wx_x, ty, wx_w, 18.0),
                             theme.island_muted,
                             false,
+                        );
+                        wx_left_x = wx_x;
+                    }
+                }
+                if let Some((pct, charging)) = crate::win_shell::system_battery() {
+                    let gap = wx_left_x - clock_end_x;
+                    if gap >= 48.0 {
+                        let bx = clock_end_x + (gap - 44.0) * 0.5;
+                        let bcol = if charging {
+                            theme.status_ok
+                        } else if pct <= 20 {
+                            theme.status_crit
+                        } else if pct <= 35 {
+                            theme.status_warn
+                        } else {
+                            theme.island_muted
+                        };
+                        stroke_rr(&rt, &brush, RectF::new(bx, ty + 4.8, 13.0, 8.4), 1.8, bcol, 1.0);
+                        fill_rr(&rt, &brush, RectF::new(bx + 13.4, ty + 7.2, 1.6, 3.6), 0.7, bcol);
+                        let fill_w = (9.4 * (pct as f32 / 100.0)).max(1.2);
+                        fill_rr(&rt, &brush, RectF::new(bx + 1.8, ty + 6.6, fill_w, 4.8), 1.0, bcol);
+                        self.draw_text_on(
+                            &rt,
+                            &brush,
+                            &format!("{pct}%"),
+                            &self.fmt_pill,
+                            RectF::new(bx + 16.0, ty, 28.0, 18.0),
+                            if pct <= 20 && !charging { theme.text_crit } else { theme.island_muted },
+                            true,
                         );
                     }
                 }
@@ -2013,34 +2130,79 @@ impl Renderer {
                 }
             }
 
-            // News headline row (opt-in RSS — click to open article in browser)
+            // News headline marquee row (opt-in RSS — smoothly cycles all headlines; click opens the article under cursor)
             if bands.show_news {
                 let nr = bands.news_rect;
                 let tag = RectF::new(nr.x, nr.y + 3.0, 22.0, 13.0);
                 fill_rr(&rt, &brush, tag, 3.5, with_alpha(rgb(6, 182, 212), 0.28));
                 self.draw_text_on(&rt, &brush, "NW", &self.fmt_pill, tag, rgb(103, 232, 249), false);
-                let ntxt = if state.news_loading {
-                    "Loading headlines…".to_string()
+                let text_area = RectF::new(nr.x + 28.0, nr.y, (nr.w - 60.0).max(60.0), nr.h);
+                if state.news_loading {
+                    self.draw_text_on(&rt, &brush, "Loading headlines…", &self.fmt_card_sub, text_area, theme.island_muted, false);
                 } else if let Some(n) = &state.news {
-                    if let Some(first) = n.items.first() {
-                        first.title.clone()
+                    if !n.items.is_empty() {
+                        self.ensure_ticker(n.fetched_at, &n.items);
+                        let loop_w = self.ticker_loop_w;
+                        let scroll = state.news_scroll_px.rem_euclid(loop_w);
+                        let active_idx = self
+                            .ticker_spans
+                            .iter()
+                            .find(|(s, e, _)| scroll >= *s && scroll < *e)
+                            .map(|(_, _, i)| *i)
+                            .unwrap_or(0);
+                        unsafe {
+                            rt.PushAxisAlignedClip(
+                                &D2D_RECT_F {
+                                    left: text_area.x,
+                                    top: text_area.y,
+                                    right: text_area.right(),
+                                    bottom: text_area.bottom(),
+                                },
+                                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                        }
+                        let x1 = text_area.x - scroll;
+                        self.draw_text_on(
+                            &rt,
+                            &brush,
+                            &self.ticker_joined,
+                            &self.fmt_card_sub,
+                            RectF::new(x1, nr.y, loop_w + 8.0, nr.h),
+                            theme.island_text,
+                            false,
+                        );
+                        if x1 + loop_w < text_area.right() {
+                            self.draw_text_on(
+                                &rt,
+                                &brush,
+                                &self.ticker_joined,
+                                &self.fmt_card_sub,
+                                RectF::new(x1 + loop_w, nr.y, loop_w + 8.0, nr.h),
+                                theme.island_text,
+                                false,
+                            );
+                        }
+                        unsafe {
+                            rt.PopAxisAlignedClip();
+                        }
+                        let ctr = format!("{}/{}", active_idx + 1, n.items.len());
+                        self.draw_text_on(
+                            &rt,
+                            &brush,
+                            &ctr,
+                            &self.fmt_pill,
+                            RectF::new(nr.right() - 25.0, nr.y, 25.0, nr.h),
+                            theme.island_muted,
+                            true,
+                        );
                     } else if !n.error.is_empty() {
-                        "News offline · Click to retry".to_string()
+                        self.draw_text_on(&rt, &brush, "News offline · Click to retry", &self.fmt_card_sub, text_area, theme.island_muted, false);
                     } else {
-                        "No headlines".to_string()
+                        self.draw_text_on(&rt, &brush, "No headlines", &self.fmt_card_sub, text_area, theme.island_muted, false);
                     }
                 } else {
-                    "Click to load headlines".to_string()
-                };
-                self.draw_text_on(
-                    &rt,
-                    &brush,
-                    &ntxt,
-                    &self.fmt_card_sub,
-                    RectF::new(nr.x + 28.0, nr.y, nr.w - 28.0, nr.h),
-                    theme.island_text,
-                    false,
-                );
+                    self.draw_text_on(&rt, &brush, "Click to load headlines", &self.fmt_card_sub, text_area, theme.island_muted, false);
+                }
                 if bands.show_limits {
                     fill_rr(&rt, &brush, RectF::new(inner_x, nr.bottom() + 1.5, inner_w, 1.0), 0.5, theme.divider);
                 }

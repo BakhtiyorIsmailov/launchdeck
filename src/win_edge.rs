@@ -35,6 +35,7 @@ const TIMER_POMO: usize = 3;
 const TIMER_CLOCK: usize = 4;
 const TIMER_MEDIA_REFRESH: usize = 5;
 const TIMER_REMINDER: usize = 6;
+const TIMER_TICKER: usize = 7;
 
 const IDLE_PILL_H: f32 = 28.0;
 
@@ -108,6 +109,27 @@ pub fn sync_reminder_timer() {
         let _ = KillTimer(hwnd, TIMER_REMINDER);
         if let Some(ms) = next_ms {
             let _ = SetTimer(hwnd, TIMER_REMINDER, ms, None);
+        }
+    }
+}
+
+pub fn sync_ticker_timer() {
+    let info = RT.with(|c| {
+        let guard = c.borrow();
+        let rt = guard.as_ref()?;
+        let active = rt.state.config.general.edge_button == EdgePosition::Island
+            && rt.state.config.general.show_news
+            && !rt.state.panel_visible
+            && rt.state.edge_hovered
+            && rt.state.news.as_ref().is_some_and(|n| n.has_items());
+        Some((rt.edge_hwnd, active))
+    });
+    let Some((hwnd, active)) = info else { return };
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_TICKER);
+        if active {
+            // 50 ms (~20 FPS) ONLY while hovering expanded Island; killed immediately on collapse (0% idle CPU).
+            let _ = SetTimer(hwnd, TIMER_TICKER, 50, None);
         }
     }
 }
@@ -308,7 +330,7 @@ pub fn apply_edge_placement(p: EdgePlacement) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
-            // Render layered bitmap BEFORE showing to avoid blank flash.
+            // Render layered bitmap BEFORE showing (`UpdateLayeredWindow` updates position, size & alpha atomically).
             RT.with(|c| {
                 if let Some(rt) = c.borrow_mut().as_mut() {
                     rt.renderer.render_island_layered(
@@ -323,15 +345,19 @@ pub fn apply_edge_placement(p: EdgePlacement) {
                     );
                 }
             });
-            let _ = SetWindowPos(
-                p.edge_hwnd,
-                HWND_TOPMOST,
-                p.x,
-                p.y,
-                p.px_w,
-                p.px_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            if switched {
+                let _ = SetWindowPos(
+                    p.edge_hwnd,
+                    HWND_TOPMOST,
+                    p.x,
+                    p.y,
+                    p.px_w,
+                    p.px_h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = ShowWindow(p.edge_hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE);
+            }
         } else {
             if (ex & layered_bit) != 0 {
                 SetWindowLongPtrW(p.edge_hwnd, GWL_EXSTYLE, ex & !layered_bit);
@@ -413,6 +439,7 @@ fn begin_morph(edge_hwnd: HWND, expand: bool) {
         )
     });
     if !is_island {
+        sync_ticker_timer();
         position_edge_safe();
         return;
     }
@@ -427,6 +454,7 @@ fn begin_morph(edge_hwnd: HWND, expand: bool) {
                 rt.state.island_target_expanded = expand;
             }
         });
+        sync_ticker_timer();
         position_edge_safe();
         return;
     }
@@ -439,6 +467,7 @@ fn begin_morph(edge_hwnd: HWND, expand: bool) {
             rt.state.island_target_expanded = expand;
         }
     });
+    sync_ticker_timer();
     unsafe {
         let _ = SetTimer(edge_hwnd, TIMER_ANIM, anim_frame_ms(), None);
     }
@@ -580,6 +609,56 @@ pub unsafe extern "system" fn edge_wnd_proc(
                     let _ = MessageBeep(0x40);
                     sync_reminder_timer();
                     position_edge_safe();
+                }
+                TIMER_TICKER => {
+                    let mut pt = POINT::default();
+                    let mut wr = RECT::default();
+                    let cursor_inside = unsafe {
+                        GetCursorPos(&mut pt).is_ok()
+                            && windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr).is_ok()
+                            && pt.x >= wr.left
+                            && pt.x <= wr.right
+                            && pt.y >= wr.top
+                            && pt.y <= wr.bottom
+                    };
+                    enum TickerAct {
+                        Tick,
+                        Stop,
+                        Collapse,
+                    }
+                    let act = RT.with(|c| {
+                        let mut guard = c.borrow_mut();
+                        let Some(rt) = guard.as_mut() else {
+                            return TickerAct::Stop;
+                        };
+                        if rt.state.panel_visible
+                            || !rt.state.edge_hovered
+                            || !rt.state.config.general.show_news
+                            || !rt.state.news.as_ref().is_some_and(|n| n.has_items())
+                        {
+                            return TickerAct::Stop;
+                        }
+                        if !cursor_inside && !rt.state.menu_open && rt.state.island_morph >= 0.99 {
+                            rt.state.edge_hovered = false;
+                            rt.state.island_leave_pending = false;
+                            return TickerAct::Collapse;
+                        }
+                        if rt.state.island_morph >= 0.68 {
+                            rt.state.news_scroll_px += 2.1; // ~42 px/s smooth marquee
+                            return TickerAct::Tick;
+                        }
+                        TickerAct::Tick
+                    });
+                    match act {
+                        TickerAct::Tick => position_edge_safe(),
+                        TickerAct::Stop => {
+                            let _ = KillTimer(hwnd, TIMER_TICKER);
+                        }
+                        TickerAct::Collapse => {
+                            let _ = KillTimer(hwnd, TIMER_TICKER);
+                            begin_morph(hwnd, false);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -766,8 +845,7 @@ pub unsafe extern "system" fn edge_wnd_proc(
             enum IslandHit {
                 Media(u8),
                 Reminder(u64),
-                NewsUrl(String),
-                NewsRefresh,
+                NewsAt(f32),
             }
             let island_hit = lx_ly.and_then(|(lx, ly)| {
                 RT.with(|c| {
@@ -798,17 +876,7 @@ pub unsafe extern "system" fn edge_wnd_proc(
                         }
                     }
                     if b.show_news && b.news_rect.contains(lx, ly) {
-                        if let Some(url) = rt
-                            .state
-                            .news
-                            .as_ref()
-                            .and_then(|n| n.items.first())
-                            .map(|it| it.url.clone())
-                            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-                        {
-                            return Some(IslandHit::NewsUrl(url));
-                        }
-                        return Some(IslandHit::NewsRefresh);
+                        return Some(IslandHit::NewsAt(lx - (b.news_rect.x + 28.0)));
                     }
                     None
                 })
@@ -837,11 +905,21 @@ pub unsafe extern "system" fn edge_wnd_proc(
                         sync_reminder_timer();
                         position_edge_safe();
                     }
-                    IslandHit::NewsUrl(url) => {
-                        let _ = crate::launcher::open_url_safe(hwnd, &url);
-                    }
-                    IslandHit::NewsRefresh => {
-                        spawn_news_fetch(true);
+                    IslandHit::NewsAt(local_x) => {
+                        let url_opt = RT.with(|c| {
+                            let mut guard = c.borrow_mut();
+                            let rt = guard.as_mut()?;
+                            let n = rt.state.news.as_ref()?;
+                            let items = n.items.clone();
+                            let fetched = n.fetched_at;
+                            let scroll = rt.state.news_scroll_px;
+                            rt.renderer.news_url_at(fetched, &items, scroll, local_x)
+                        });
+                        if let Some(url) = url_opt {
+                            let _ = crate::launcher::open_url_safe(hwnd, &url);
+                        } else {
+                            spawn_news_fetch(true);
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -855,6 +933,7 @@ pub unsafe extern "system" fn edge_wnd_proc(
                     rt.state.edge_hovered = false;
                     let _ = KillTimer(hwnd, TIMER_ANIM);
                     let _ = KillTimer(hwnd, TIMER_LEAVE);
+                    let _ = KillTimer(hwnd, TIMER_TICKER);
                     return Some(true);
                 }
                 let was_dragging = rt.state.edge_dragging;

@@ -176,6 +176,7 @@ pub struct AppState {
     pub weather_loading: bool,
     pub news: Option<NewsData>,
     pub news_loading: bool,
+    pub news_scroll_px: f32,
     pub reminders: RemindersState,
     /// `0.0` = compact idle pill, `1.0` = expanded hover card (animated via transient timer).
     pub island_morph: f32,
@@ -335,6 +336,7 @@ impl AppState {
             weather_loading: false,
             news: None,
             news_loading: false,
+            news_scroll_px: 0.0,
             reminders,
             island_morph: 0.0,
             island_target_expanded: false,

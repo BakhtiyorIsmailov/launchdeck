@@ -703,6 +703,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 rt.state.news_loading = false;
                 if let Some(n) = ndata {
                     rt.state.news = Some(n);
+                    rt.state.news_scroll_px = 0.0;
                     rt.state.rebuild_displayed();
                     return Some((rt.state.panel_visible, rt.state.config.general.edge_button == EdgePosition::Island));
                 }

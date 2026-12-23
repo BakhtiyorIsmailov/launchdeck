@@ -110,6 +110,34 @@ struct DevModeW {
     _rest: [u32; 8],
 }
 
+/// Returns `(percent, charging)` on laptops with a battery, or `None` on desktops.
+pub fn system_battery() -> Option<(u8, bool)> {
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(lp: *mut SystemPowerStatus) -> i32;
+    }
+    unsafe {
+        let mut s = std::mem::zeroed::<SystemPowerStatus>();
+        if GetSystemPowerStatus(&mut s) != 0
+            && (s.battery_flag & 128) == 0
+            && s.battery_life_percent <= 100
+        {
+            Some((s.battery_life_percent, s.ac_line_status == 1))
+        } else {
+            None
+        }
+    }
+}
+
 /// Optional working-set trim after hiding the panel.
 pub fn trim_working_set() {
     unsafe {
