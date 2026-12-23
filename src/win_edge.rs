@@ -10,7 +10,7 @@ use crate::win_shell::{
     is_foreground_fullscreen, local_second, resolve_monitor_work_area, WM_DROPFILES_MSG,
     WM_MOUSELEAVE_MSG, WM_NCHITTEST_MSG, SPI_SETWORKAREA_ID,
 };
-use crate::{spawn_weather_fetch, Runtime, RT};
+use crate::{spawn_news_fetch, spawn_weather_fetch, Runtime, RT};
 use std::cell::Cell;
 use std::mem::size_of;
 use std::time::Instant;
@@ -34,6 +34,7 @@ const TIMER_LEAVE: usize = 2;
 const TIMER_POMO: usize = 3;
 const TIMER_CLOCK: usize = 4;
 const TIMER_MEDIA_REFRESH: usize = 5;
+const TIMER_REMINDER: usize = 6;
 
 const IDLE_PILL_H: f32 = 28.0;
 
@@ -89,6 +90,24 @@ pub fn sync_clock_timer() {
                 ((60 - local_second().min(59)).max(1)) * 1000
             };
             let _ = SetTimer(hwnd, TIMER_CLOCK, ms, None);
+        }
+    }
+}
+
+pub fn sync_reminder_timer() {
+    let info = RT.with(|c| {
+        let guard = c.borrow();
+        let rt = guard.as_ref()?;
+        if !rt.state.config.general.show_reminders {
+            return Some((rt.edge_hwnd, None));
+        }
+        Some((rt.edge_hwnd, rt.state.reminders.next_timer_ms()))
+    });
+    let Some((hwnd, next_ms)) = info else { return };
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_REMINDER);
+        if let Some(ms) = next_ms {
+            let _ = SetTimer(hwnd, TIMER_REMINDER, ms, None);
         }
     }
 }
@@ -556,6 +575,12 @@ pub unsafe extern "system" fn edge_wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_MEDIA_REFRESH);
                     refresh_media_safe();
                 }
+                TIMER_REMINDER => {
+                    let _ = KillTimer(hwnd, TIMER_REMINDER);
+                    let _ = MessageBeep(0x40);
+                    sync_reminder_timer();
+                    position_edge_safe();
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -666,6 +691,7 @@ pub unsafe extern "system" fn edge_wnd_proc(
             } else if start_expand {
                 refresh_media_safe();
                 spawn_weather_fetch(false);
+                spawn_news_fetch(false);
                 begin_morph(hwnd, true);
             }
             if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
@@ -736,8 +762,14 @@ pub unsafe extern "system" fn edge_wnd_proc(
                     Some((px / scale, py / scale))
                 })
             };
-            // Check clickable media buttons inside the expanded Dynamic Island before toggling panel.
-            let media_hit = lx_ly.and_then(|(lx, ly)| {
+            // Check clickable media, reminder, and news rows inside the expanded Dynamic Island.
+            enum IslandHit {
+                Media(u8),
+                Reminder(u64),
+                NewsUrl(String),
+                NewsRefresh,
+            }
+            let island_hit = lx_ly.and_then(|(lx, ly)| {
                 RT.with(|c| {
                     let guard = c.borrow();
                     let rt = guard.as_ref()?;
@@ -751,27 +783,67 @@ pub unsafe extern "system" fn edge_wnd_proc(
                     let scale = rt.state.edge_dpi_scale.max(0.5);
                     let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
                     let b = compute_island_bands(&rt.state, max_lw);
-                    if !b.show_media {
-                        return None;
+                    if b.show_media {
+                        if b.media_prev.contains(lx, ly) {
+                            return Some(IslandHit::Media(0));
+                        } else if b.media_play.contains(lx, ly) {
+                            return Some(IslandHit::Media(1));
+                        } else if b.media_next.contains(lx, ly) {
+                            return Some(IslandHit::Media(2));
+                        }
                     }
-                    if b.media_prev.contains(lx, ly) {
-                        Some(0u8)
-                    } else if b.media_play.contains(lx, ly) {
-                        Some(1u8)
-                    } else if b.media_next.contains(lx, ly) {
-                        Some(2u8)
-                    } else {
-                        None
+                    if b.show_reminder && b.reminder_rect.contains(lx, ly) {
+                        if let Some(r) = rt.state.reminders.top_active() {
+                            return Some(IslandHit::Reminder(r.id));
+                        }
                     }
+                    if b.show_news && b.news_rect.contains(lx, ly) {
+                        if let Some(url) = rt
+                            .state
+                            .news
+                            .as_ref()
+                            .and_then(|n| n.items.first())
+                            .map(|it| it.url.clone())
+                            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                        {
+                            return Some(IslandHit::NewsUrl(url));
+                        }
+                        return Some(IslandHit::NewsRefresh);
+                    }
+                    None
                 })
             });
-            if let Some(op) = media_hit {
-                match op {
-                    0 => media_prev(),
-                    1 => media_play_pause(),
-                    _ => media_next(),
+            if let Some(hit) = island_hit {
+                match hit {
+                    IslandHit::Media(op) => {
+                        match op {
+                            0 => media_prev(),
+                            1 => media_play_pause(),
+                            _ => media_next(),
+                        }
+                        let _ = SetTimer(hwnd, TIMER_MEDIA_REFRESH, 450, None);
+                    }
+                    IslandHit::Reminder(id) => {
+                        RT.with(|c| {
+                            if let Some(rt) = c.borrow_mut().as_mut() {
+                                if rt.state.reminders.toggle_done(id) {
+                                    if let Some(dir) = rt.state.config_path.parent() {
+                                        rt.state.reminders.save(dir);
+                                    }
+                                    rt.state.rebuild_displayed();
+                                }
+                            }
+                        });
+                        sync_reminder_timer();
+                        position_edge_safe();
+                    }
+                    IslandHit::NewsUrl(url) => {
+                        let _ = crate::launcher::open_url_safe(hwnd, &url);
+                    }
+                    IslandHit::NewsRefresh => {
+                        spawn_news_fetch(true);
+                    }
                 }
-                let _ = SetTimer(hwnd, TIMER_MEDIA_REFRESH, 450, None);
                 return LRESULT(0);
             }
             let should_toggle = RT.with(|c| {

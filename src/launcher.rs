@@ -59,6 +59,14 @@ fn shell_exec_show(
     }
 }
 
+pub fn open_url_safe(hwnd: HWND, url: &str) -> Result<(), String> {
+    let u = url.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return Err("Refusing non-HTTP URL".to_string());
+    }
+    shell_exec(hwnd, "open", u, "", "")
+}
+
 pub fn launch_item(hwnd: HWND, item: &ItemConfig, terminal_pref: &str) -> Result<(), String> {
     let target = expand_env(item.target.trim());
     let args = expand_env(item.args.trim());

@@ -161,6 +161,14 @@ pub struct GeneralConfig {
     pub weather_unit: String,
     /// Minimum minutes between Open-Meteo refreshes (5..=180).
     pub weather_refresh_mins: u32,
+    /// Opt-in RSS/Atom headlines via native Windows winhttp.dll (zero API key).
+    pub show_news: bool,
+    /// Custom HTTPS RSS/Atom feed URL (empty = BBC World RSS).
+    pub news_feed_url: String,
+    /// Minimum minutes between RSS refreshes (5..=180).
+    pub news_refresh_mins: u32,
+    /// Show local persistent reminders in Dynamic Island & `rem` search prefix.
+    pub show_reminders: bool,
     /// Show AI quota LEDs / bars inside the Dynamic Island.
     pub show_island_limits: bool,
     /// Show today's active AI agent sessions on the Limits page and `sessions` search.
@@ -267,6 +275,10 @@ impl Default for GeneralConfig {
             weather_lon: 0.0,
             weather_unit: "celsius".to_string(),
             weather_refresh_mins: 30,
+            show_news: false,
+            news_feed_url: String::new(),
+            news_refresh_mins: 30,
+            show_reminders: true,
             show_island_limits: true,
             show_today_sessions: true,
             show_settings_page: true,

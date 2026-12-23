@@ -797,6 +797,10 @@ impl Renderer {
             Some(("SET", with_alpha(accent, 0.20), theme.text_secondary))
         } else if item.target.starts_with("action:city:") {
             Some(("CITY", with_alpha(theme.status_share, 0.22), theme.text_primary))
+        } else if item.target.starts_with("action:url:") {
+            Some(("NEWS", with_alpha(rgb(6, 182, 212), 0.24), theme.text_primary))
+        } else if item.target.starts_with("action:rem:") {
+            Some(("REM", with_alpha(theme.status_warn, 0.24), theme.text_primary))
         } else if item.target.starts_with("action:session:") {
             Some(("SES", with_alpha(accent, 0.24), theme.text_primary))
         } else if item.target.starts_with("action:media:") {
@@ -1858,7 +1862,9 @@ impl Renderer {
             }
         }
 
-        let expanded_view = !open && morph >= 0.68 && (bands.show_top_bar || bands.show_media || !pills.is_empty());
+        let expanded_view = !open
+            && morph >= 0.68
+            && (bands.show_top_bar || bands.show_media || bands.show_reminder || bands.show_news || !pills.is_empty());
         let show_compact = !open && morph < 0.35;
 
         let gx = pill.x + if expanded_view { 14.0 } else { 8.0 };
@@ -1901,17 +1907,17 @@ impl Renderer {
                     );
                 }
                 if has_weather_cfg {
-                    let wx_w = 136.0;
+                    let wx_w = 138.0;
                     let wx_x = pill.right() - 14.0 - wx_w;
                     if let Some(w) = weather_ok {
-                        self.draw_weather_icon(&rt, &brush, w.icon(), wx_x + 10.0, ty + 9.0, body_col);
+                        self.draw_weather_icon(&rt, &brush, w.icon(), wx_x + 9.0, ty + 9.0, body_col);
                         let wtxt = format!("{} · {}", w.temp_short(), w.label());
                         self.draw_text_on(
                             &rt,
                             &brush,
                             &wtxt,
-                            &self.fmt_pill,
-                            RectF::new(wx_x + 22.0, ty, wx_w - 22.0, 18.0),
+                            &self.fmt_card_sub,
+                            RectF::new(wx_x + 21.0, ty, wx_w - 21.0, 18.0),
                             theme.island_text,
                             true,
                         );
@@ -1970,8 +1976,73 @@ impl Renderer {
                     fill_rr(&rt, &brush, rect, 5.0, with_alpha(theme.island_text, 0.10));
                     self.draw_media_glyph(&rt, &brush, kind, rect, theme.island_text);
                 }
-                if bands.show_limits {
+                if bands.show_limits || bands.show_reminder || bands.show_news {
                     fill_rr(&rt, &brush, RectF::new(inner_x, my + 24.5, inner_w, 1.0), 0.5, theme.divider);
+                }
+            }
+
+            // Reminder row (local persistent note / due alert — click to mark done)
+            if bands.show_reminder {
+                if let Some(rem) = state.reminders.top_active() {
+                    let rr = bands.reminder_rect;
+                    let offset_secs = (state.config.monitor.utc_offset_hours * 3600.0) as i64;
+                    let (rtxt, due) = crate::reminders::format_reminder_line(rem, state.config.general.clock_24h, offset_secs);
+                    let dot_col = if due { theme.status_warn } else { rgb(167, 139, 250) };
+                    fill_rr(&rt, &brush, RectF::new(rr.x + 1.0, rr.y + 6.5, 6.0, 6.0), 3.0, dot_col);
+                    self.draw_text_on(
+                        &rt,
+                        &brush,
+                        &rtxt,
+                        &self.fmt_card_sub,
+                        RectF::new(rr.x + 13.0, rr.y, rr.w - 42.0, rr.h),
+                        if due { theme.text_warn } else { theme.island_text },
+                        true,
+                    );
+                    self.draw_text_on(
+                        &rt,
+                        &brush,
+                        "Done",
+                        &self.fmt_pill,
+                        RectF::new(rr.right() - 28.0, rr.y, 28.0, rr.h),
+                        theme.island_muted,
+                        false,
+                    );
+                    if bands.show_news || bands.show_limits {
+                        fill_rr(&rt, &brush, RectF::new(inner_x, rr.bottom() + 1.5, inner_w, 1.0), 0.5, theme.divider);
+                    }
+                }
+            }
+
+            // News headline row (opt-in RSS — click to open article in browser)
+            if bands.show_news {
+                let nr = bands.news_rect;
+                let tag = RectF::new(nr.x, nr.y + 3.0, 22.0, 13.0);
+                fill_rr(&rt, &brush, tag, 3.5, with_alpha(rgb(6, 182, 212), 0.28));
+                self.draw_text_on(&rt, &brush, "NW", &self.fmt_pill, tag, rgb(103, 232, 249), false);
+                let ntxt = if state.news_loading {
+                    "Loading headlines…".to_string()
+                } else if let Some(n) = &state.news {
+                    if let Some(first) = n.items.first() {
+                        first.title.clone()
+                    } else if !n.error.is_empty() {
+                        "News offline · Click to retry".to_string()
+                    } else {
+                        "No headlines".to_string()
+                    }
+                } else {
+                    "Click to load headlines".to_string()
+                };
+                self.draw_text_on(
+                    &rt,
+                    &brush,
+                    &ntxt,
+                    &self.fmt_card_sub,
+                    RectF::new(nr.x + 28.0, nr.y, nr.w - 28.0, nr.h),
+                    theme.island_text,
+                    false,
+                );
+                if bands.show_limits {
+                    fill_rr(&rt, &brush, RectF::new(inner_x, nr.bottom() + 1.5, inner_w, 1.0), 0.5, theme.divider);
                 }
             }
 

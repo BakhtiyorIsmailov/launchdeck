@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_TRAYICON: u32 = WM_USER + 10;
 pub const WM_USAGE_UPDATED: u32 = WM_USER + 11;
 pub const WM_WEATHER_UPDATED: u32 = WM_USER + 12;
+pub const WM_NEWS_UPDATED: u32 = WM_USER + 13;
 pub const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 pub const WM_LBUTTONDBLCLK_MSG: u32 = 0x0203;
 pub const WM_DROPFILES_MSG: u32 = 0x0233;

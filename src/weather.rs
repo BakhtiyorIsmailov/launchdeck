@@ -154,7 +154,7 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn https_get(host: &str, path: &str) -> Result<String, String> {
+pub(crate) fn https_get(host: &str, path: &str) -> Result<String, String> {
     let agent = wide_null("LaunchDeck/1.2");
     let whost = wide_null(host);
     let verb = wide_null("GET");
@@ -407,6 +407,22 @@ fn read_local_time() -> WinSystemTime {
 
 pub fn local_second() -> u32 {
     read_local_time().second as u32
+}
+
+pub fn local_hm(epoch: i64, offset_secs: i64, use_24h: bool) -> String {
+    let rem = (epoch + offset_secs).rem_euclid(86_400);
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    if use_24h {
+        format!("{h:02}:{m:02}")
+    } else {
+        let pm = h >= 12;
+        let h12 = match h % 12 {
+            0 => 12,
+            v => v,
+        };
+        format!("{h12}:{m:02} {}", if pm { "PM" } else { "AM" })
+    }
 }
 
 /// Returns `(hour:minute[:sec], short_date)` using Windows local system time (zero crates).

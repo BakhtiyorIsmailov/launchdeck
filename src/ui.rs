@@ -3,6 +3,8 @@ use crate::clipboard::ClipboardState;
 use crate::commands::{eval_math, format_math, list_processes, parse_duration_secs};
 use crate::config::{item_exists, Config, EdgePosition, ItemConfig, ItemKind};
 use crate::media::MediaInfo;
+use crate::news::NewsData;
+use crate::reminders::{format_reminder_line, RemindersState};
 use crate::shelf::ShelfState;
 use crate::theme::THEME_NAMES;
 use crate::timer::FocusTimer;
@@ -172,6 +174,9 @@ pub struct AppState {
     pub media: MediaInfo,
     pub weather: Option<WeatherData>,
     pub weather_loading: bool,
+    pub news: Option<NewsData>,
+    pub news_loading: bool,
+    pub reminders: RemindersState,
     /// `0.0` = compact idle pill, `1.0` = expanded hover card (animated via transient timer).
     pub island_morph: f32,
     pub island_target_expanded: bool,
@@ -189,6 +194,10 @@ pub struct IslandBands {
     pub media_prev: RectF,
     pub media_play: RectF,
     pub media_next: RectF,
+    pub show_reminder: bool,
+    pub reminder_rect: RectF,
+    pub show_news: bool,
+    pub news_rect: RectF,
     pub show_limits: bool,
     pub limits_y: f32,
     pub expanded_w: f32,
@@ -204,7 +213,14 @@ pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
             .is_some_and(|s| s.online && !s.accounts.is_empty());
     let show_top = g.show_clock || g.show_weather;
     let show_media = g.show_media && (state.media.active || state.media.has_track());
-    let expanded_w = (if show_top || show_media { 386.0f32 } else { 360.0f32 }).min(max_lw);
+    let show_reminder = g.show_reminders && state.reminders.top_active().is_some();
+    let show_news = g.show_news
+        && (state.news_loading
+            || state
+                .news
+                .as_ref()
+                .is_some_and(|n| n.has_items() || !n.error.is_empty()));
+    let expanded_w = (if show_top || show_media || show_news || show_reminder { 408.0f32 } else { 360.0f32 }).min(max_lw);
 
     let pad_y = if g.island_style == "notch" { 0.0 } else { 2.0 };
     let mut y = pad_y + 6.0;
@@ -227,12 +243,22 @@ pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
         b.media_prev = RectF::new(rx - 74.0, by, 22.0, 20.0);
         y += 28.0;
     }
+    if show_reminder {
+        b.show_reminder = true;
+        b.reminder_rect = RectF::new(14.0, y, (expanded_w - 28.0).max(120.0), 19.0);
+        y += 22.0;
+    }
+    if show_news {
+        b.show_news = true;
+        b.news_rect = RectF::new(14.0, y, (expanded_w - 28.0).max(120.0), 19.0);
+        y += 22.0;
+    }
     if has_pills {
         b.show_limits = true;
         b.limits_y = y;
         y += 66.0;
     }
-    if !show_top && !show_media && !has_pills {
+    if !show_top && !show_media && !show_reminder && !show_news && !has_pills {
         y += 26.0;
     }
     b.expanded_h = y + 22.0 + if g.island_style == "notch" { 5.0 } else { 7.0 };
@@ -265,6 +291,10 @@ impl AppState {
         let shelf = config_path
             .parent()
             .map(ShelfState::load)
+            .unwrap_or_default();
+        let reminders = config_path
+            .parent()
+            .map(RemindersState::load)
             .unwrap_or_default();
         let dims = (config.general.panel_width, config.general.panel_height);
         let mut s = Self {
@@ -303,6 +333,9 @@ impl AppState {
             media: MediaInfo::default(),
             weather: None,
             weather_loading: false,
+            news: None,
+            news_loading: false,
+            reminders,
             island_morph: 0.0,
             island_target_expanded: false,
             island_leave_pending: false,
@@ -520,6 +553,8 @@ impl AppState {
             format!("{} · Type: city <name> to change", g.weather_city)
         };
         push("Weather City", city_sub, "weather_refresh", "CT", "#38BDF8", "Island & Widgets");
+        push("News Headlines", format!("Status: {} · RSS in Island", onoff(g.show_news)), "show_news", onoff(g.show_news), acc(g.show_news), "Island & Widgets");
+        push("Reminders", format!("Status: {} · Local notes & alerts", onoff(g.show_reminders)), "show_reminders", onoff(g.show_reminders), acc(g.show_reminders), "Island & Widgets");
         push("AI Limit LEDs", format!("Status: {} · Quotas in Island", onoff(g.show_island_limits)), "show_island_limits", onoff(g.show_island_limits), acc(g.show_island_limits), "Island & Widgets");
         push("Today's Sessions", format!("Status: {} · Sessions tab & search", onoff(g.show_today_sessions)), "show_today_sessions", onoff(g.show_today_sessions), acc(g.show_today_sessions), "Island & Widgets");
 
@@ -638,6 +673,105 @@ impl AppState {
                     "#38BDF8",
                     false,
                 ));
+            }
+        } else if q == "news" {
+            if !self.config.general.show_news {
+                items.push(action_item(
+                    "Enable News Headlines".to_string(),
+                    "Fetch BBC World RSS via winhttp".to_string(),
+                    "action:cfg:show_news".to_string(),
+                    "NW",
+                    "#06B6D4",
+                    false,
+                ));
+            } else if let Some(n) = &self.news {
+                if !n.items.is_empty() {
+                    for it in &n.items {
+                        items.push(action_item(
+                            it.title.clone(),
+                            "Click to open article in browser".to_string(),
+                            format!("action:url:{}", it.url),
+                            "NW",
+                            "#06B6D4",
+                            false,
+                        ));
+                    }
+                } else {
+                    items.push(action_item(
+                        if self.news_loading { "Loading headlines…".into() } else { "Refresh headlines".into() },
+                        if n.error.is_empty() { "BBC World RSS".into() } else { n.error.clone() },
+                        "action:cfg:news_refresh".to_string(),
+                        "NW",
+                        "#06B6D4",
+                        false,
+                    ));
+                }
+            } else {
+                items.push(action_item(
+                    if self.news_loading { "Loading headlines…".into() } else { "Fetch headlines".into() },
+                    "BBC World RSS".to_string(),
+                    "action:cfg:news_refresh".to_string(),
+                    "NW",
+                    "#06B6D4",
+                    false,
+                ));
+            }
+        } else if q == "rem" || q == "reminders" || q.starts_with("rem ") || q.starts_with("remind ") {
+            let arg = raw_q
+                .split_once(' ')
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            if arg.eq_ignore_ascii_case("clear") {
+                items.push(action_item(
+                    "Clear completed reminders".to_string(),
+                    "Removes checked reminders".to_string(),
+                    "action:rem:clear".to_string(),
+                    "RM",
+                    "#F59E0B",
+                    false,
+                ));
+            } else if !arg.is_empty() {
+                items.push(action_item(
+                    format!("Remind: {arg}"),
+                    "Supports 15m / 14:30 prefix · Enter".to_string(),
+                    format!("action:rem:add:{arg}"),
+                    "RM",
+                    "#F59E0B",
+                    false,
+                ));
+            } else {
+                let offset_secs = (self.config.monitor.utc_offset_hours * 3600.0) as i64;
+                let mut has_done = false;
+                for r in &self.reminders.items {
+                    if r.done {
+                        has_done = true;
+                    }
+                    let (line, due) = format_reminder_line(r, self.config.general.clock_24h, offset_secs);
+                    items.push(action_item(
+                        line,
+                        if r.done {
+                            "Click to mark active".to_string()
+                        } else if due {
+                            "Due now · Click to mark done".to_string()
+                        } else {
+                            "Click to mark done".to_string()
+                        },
+                        format!("action:rem:toggle:{}", r.id),
+                        if r.done { "OK" } else { "RM" },
+                        if r.done { "#22C55E" } else { "#F59E0B" },
+                        !r.done && due,
+                    ));
+                }
+                if has_done {
+                    items.push(action_item(
+                        "Clear completed reminders".to_string(),
+                        "Removes checked reminders".to_string(),
+                        "action:rem:clear".to_string(),
+                        "RM",
+                        "#94A3B8",
+                        false,
+                    ));
+                }
             }
         } else if q == "media" || q == "spotify" {
             items.push(action_item(

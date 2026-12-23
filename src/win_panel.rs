@@ -11,7 +11,8 @@ use crate::theme::{Theme, THEME_NAMES};
 use crate::ui::{FooterButton, HeaderButton, HitTarget};
 use crate::win_edge::{
     apply_edge_placement, compute_edge_placement, position_edge_safe, refresh_media_safe,
-    start_pomo_timer_safe, stop_pomo_timer_safe, sync_clock_timer, toggle_pomo_timer_safe,
+    start_pomo_timer_safe, stop_pomo_timer_safe, sync_clock_timer, sync_reminder_timer,
+    toggle_pomo_timer_safe,
 };
 use crate::win_menus::{show_tile_context_menu, show_tray_menu, show_usage_context_menu};
 use crate::win_shell::{
@@ -19,9 +20,12 @@ use crate::win_shell::{
     monitor_count, register_configured_hotkey, register_tray_icon, remove_tray_icon,
     resolve_monitor_work_area, trim_working_set, HOTKEY_ID, SPI_SETWORKAREA_ID,
     WM_CAPTURECHANGED_MSG, WM_CLIPBOARDUPDATE_MSG, WM_DROPFILES_MSG, WM_LBUTTONDBLCLK_MSG,
-    WM_MOUSELEAVE_MSG, WM_TRAYICON, WM_USAGE_UPDATED, WM_WEATHER_UPDATED,
+    WM_MOUSELEAVE_MSG, WM_NEWS_UPDATED, WM_TRAYICON, WM_USAGE_UPDATED, WM_WEATHER_UPDATED,
 };
-use crate::{spawn_usage_fetch, spawn_weather_fetch, PENDING_USAGE, PENDING_WEATHER, RT};
+use crate::{
+    spawn_news_fetch, spawn_usage_fetch, spawn_weather_fetch, PENDING_NEWS, PENDING_USAGE,
+    PENDING_WEATHER, RT,
+};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
@@ -178,6 +182,7 @@ pub fn show_panel_safe() {
     refresh_media_safe();
     spawn_usage_fetch(Check::Passive);
     spawn_weather_fetch(false);
+    spawn_news_fetch(false);
 }
 
 pub fn hide_panel_safe() {
@@ -267,9 +272,11 @@ pub fn reload_config_safe(rescan: bool) {
         }
     }
     sync_clock_timer();
+    sync_reminder_timer();
     refresh_media_safe();
     spawn_usage_fetch(Check::Passive);
     spawn_weather_fetch(false);
+    spawn_news_fetch(false);
 }
 
 pub fn launch_item_safe(item: &ItemConfig) {
@@ -336,6 +343,49 @@ pub fn launch_item_safe(item: &ItemConfig) {
                     }
                     Err(e) => set_err(hwnd, e),
                 }
+            }
+            return;
+        }
+        if let Some(url) = rest.strip_prefix("url:") {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                match crate::launcher::open_url_safe(hwnd, url) {
+                    Ok(()) => hide_panel_safe(),
+                    Err(e) => set_err(hwnd, e),
+                }
+            }
+            return;
+        }
+        if let Some(op) = rest.strip_prefix("rem:") {
+            RT.with(|c| {
+                if let Some(rt) = c.borrow_mut().as_mut() {
+                    let offset_secs = (rt.state.config.monitor.utc_offset_hours * 3600.0) as i64;
+                    let changed = if let Some(text) = op.strip_prefix("add:") {
+                        let added = rt.state.reminders.add_from_input(text, offset_secs).is_some();
+                        if added {
+                            rt.state.search_query = "rem".to_string();
+                        }
+                        added
+                    } else if let Some(id_s) = op.strip_prefix("toggle:") {
+                        id_s.parse::<u64>()
+                            .ok()
+                            .is_some_and(|id| rt.state.reminders.toggle_done(id))
+                    } else if op == "clear" {
+                        rt.state.reminders.clear_done()
+                    } else {
+                        false
+                    };
+                    if changed {
+                        if let Some(dir) = rt.state.config_path.parent() {
+                            rt.state.reminders.save(dir);
+                        }
+                        rt.state.rebuild_displayed();
+                    }
+                }
+            });
+            sync_reminder_timer();
+            position_edge_safe();
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             return;
         }
@@ -416,8 +466,13 @@ pub fn launch_item_safe(item: &ItemConfig) {
                 spawn_weather_fetch(true);
                 return;
             }
+            if key == "news_refresh" {
+                spawn_news_fetch(true);
+                return;
+            }
             let mut need_rescan = false;
             let mut need_weather = false;
+            let mut need_news = false;
             let theme_opt = RT.with(|c| {
                 let mut guard = c.borrow_mut();
                 let rt = guard.as_mut()?;
@@ -441,6 +496,11 @@ pub fn launch_item_safe(item: &ItemConfig) {
                         need_weather = g.show_weather;
                     }
                     "show_island_limits" => g.show_island_limits = !g.show_island_limits,
+                    "show_news" => {
+                        g.show_news = !g.show_news;
+                        need_news = g.show_news;
+                    }
+                    "show_reminders" => g.show_reminders = !g.show_reminders,
                     "show_today_sessions" => g.show_today_sessions = !g.show_today_sessions,
                     "island_style" => {
                         g.island_style = if g.island_style == "notch" {
@@ -499,9 +559,13 @@ pub fn launch_item_safe(item: &ItemConfig) {
             if let Some(theme) = theme_opt {
                 apply_dwm_chrome(hwnd, &theme);
                 sync_clock_timer();
+                sync_reminder_timer();
                 refresh_media_safe();
                 if need_weather {
                     spawn_weather_fetch(true);
+                }
+                if need_news {
+                    spawn_news_fetch(true);
                 }
                 position_edge_safe();
                 unsafe {
@@ -627,6 +691,29 @@ pub unsafe extern "system" fn panel_wnd_proc(
                     position_edge_safe();
                 } else {
                     let _ = InvalidateRect(edge_hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NEWS_UPDATED => {
+            let ndata = PENDING_NEWS.lock().ok().and_then(|mut s| s.take());
+            let redraw = RT.with(|c| {
+                let mut guard = c.borrow_mut();
+                let rt = guard.as_mut()?;
+                rt.state.news_loading = false;
+                if let Some(n) = ndata {
+                    rt.state.news = Some(n);
+                    rt.state.rebuild_displayed();
+                    return Some((rt.state.panel_visible, rt.state.config.general.edge_button == EdgePosition::Island));
+                }
+                None
+            });
+            if let Some((panel_vis, is_island)) = redraw {
+                if panel_vis {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                if is_island {
+                    position_edge_safe();
                 }
             }
             LRESULT(0)

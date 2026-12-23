@@ -9,6 +9,8 @@ mod icons;
 mod json;
 mod launcher;
 mod media;
+mod news;
+mod reminders;
 mod renderer;
 mod sessions;
 mod shelf;
@@ -28,18 +30,21 @@ pub use crate::win_shell::log_diagnostic;
 use crate::collect::{collect, load_cached_snapshot, Check};
 use crate::config::{load_or_create_config_path, resolve_config_path, EdgePosition};
 use crate::icons::create_app_hicon;
+use crate::news::{fetch_news, load_news_cache, NewsData};
 use crate::renderer::Renderer;
 use crate::theme::Theme;
 use crate::ui::AppState;
 use crate::usage::UsageSnapshot;
 use crate::weather::{fetch_weather, load_weather_cache, WeatherData};
-use crate::win_edge::{edge_wnd_proc, position_edge_safe, refresh_media_safe, sync_clock_timer};
+use crate::win_edge::{
+    edge_wnd_proc, position_edge_safe, refresh_media_safe, sync_clock_timer, sync_reminder_timer,
+};
 use crate::win_panel::{panel_wnd_proc, show_panel_safe};
 use crate::win_shell::{
     apply_dwm_chrome, is_autostart_enabled, register_configured_hotkey, register_tray_icon,
     win_event_proc, SetWinEventHook, UnhookWinEvent, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MOVESIZEEND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_USAGE_UPDATED,
-    WM_WEATHER_UPDATED,
+    EVENT_SYSTEM_MOVESIZEEND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NEWS_UPDATED,
+    WM_USAGE_UPDATED, WM_WEATHER_UPDATED,
 };
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -71,6 +76,7 @@ pub struct Runtime {
 
 pub static PENDING_USAGE: Mutex<Option<UsageSnapshot>> = Mutex::new(None);
 pub static PENDING_WEATHER: Mutex<Option<WeatherData>> = Mutex::new(None);
+pub static PENDING_NEWS: Mutex<Option<NewsData>> = Mutex::new(None);
 pub static TOGGLE_MSG_ID: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
@@ -79,6 +85,54 @@ thread_local! {
 
 static COLLECTING: AtomicBool = AtomicBool::new(false);
 static WEATHER_FETCHING: AtomicBool = AtomicBool::new(false);
+static NEWS_FETCHING: AtomicBool = AtomicBool::new(false);
+
+/// Fetches RSS/Atom headlines on a short-lived worker thread (only when `show_news == true`).
+pub fn spawn_news_fetch(force: bool) {
+    let job = RT.with(|c| {
+        let mut guard = c.borrow_mut();
+        let rt = guard.as_mut()?;
+        if !rt.state.config.general.show_news {
+            return None;
+        }
+        let g = &rt.state.config.general;
+        let max_age = g.news_refresh_mins.clamp(5, 180);
+        if !force
+            && rt
+                .state
+                .news
+                .as_ref()
+                .is_some_and(|n| n.is_fresh_for(&g.news_feed_url, max_age))
+        {
+            return None;
+        }
+        if NEWS_FETCHING.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        rt.state.news_loading = true;
+        let dir = rt.state.config_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        Some((rt.panel_hwnd.0 as isize, dir, g.news_feed_url.clone(), max_age))
+    });
+    let Some((hwnd_raw, dir, feed, max_age)) = job else {
+        return;
+    };
+    let _ = std::thread::spawn(move || {
+        if let Some(n) = fetch_news(&dir, &feed, force, max_age) {
+            if let Ok(mut slot) = PENDING_NEWS.lock() {
+                *slot = Some(n);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_NEWS_UPDATED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        NEWS_FETCHING.store(false, Ordering::SeqCst);
+    });
+}
 
 /// Fetches Open-Meteo weather on a short-lived worker thread (only when `show_weather == true`).
 pub fn spawn_weather_fetch(force: bool) {
@@ -274,6 +328,7 @@ fn main() {
         if let Some(dir) = state.config_path.parent() {
             state.usage = load_cached_snapshot(&state.config.monitor, dir);
             state.weather = load_weather_cache(dir);
+            state.news = load_news_cache(dir);
             state.recompute_layout();
         }
         state
@@ -304,6 +359,7 @@ fn main() {
         });
 
         sync_clock_timer();
+        sync_reminder_timer();
         refresh_media_safe();
         position_edge_safe();
         let start_hidden = std::env::args().any(|a| a == "--hidden" || a == "--minimized");
@@ -312,6 +368,7 @@ fn main() {
         } else {
             spawn_usage_fetch(Check::Passive);
             spawn_weather_fetch(false);
+            spawn_news_fetch(false);
         }
 
         // Event-driven fullscreen hooks (0.00% idle CPU): foreground switches + window move/size end.
