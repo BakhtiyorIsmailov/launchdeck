@@ -10,6 +10,7 @@ mod json;
 mod launcher;
 mod media;
 mod renderer;
+mod sessions;
 mod shelf;
 mod sqlite;
 mod theme;

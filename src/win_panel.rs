@@ -339,6 +339,12 @@ pub fn launch_item_safe(item: &ItemConfig) {
             }
             return;
         }
+        if let Some(idx_s) = rest.strip_prefix("session:") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                open_session_agent(hwnd, idx, &pref);
+            }
+            return;
+        }
         if let Some(idx_s) = rest.strip_prefix("clip:") {
             if let Ok(idx) = idx_s.parse::<usize>() {
                 let text = RT.with(|c| {
@@ -435,6 +441,7 @@ pub fn launch_item_safe(item: &ItemConfig) {
                         need_weather = g.show_weather;
                     }
                     "show_island_limits" => g.show_island_limits = !g.show_island_limits,
+                    "show_today_sessions" => g.show_today_sessions = !g.show_today_sessions,
                     "island_style" => {
                         g.island_style = if g.island_style == "notch" {
                             "pill".to_string()
@@ -515,6 +522,59 @@ pub fn launch_item_safe(item: &ItemConfig) {
             hide_panel_safe();
         }
         Err(e) => set_err(hwnd, e),
+    }
+}
+
+fn open_session_agent(hwnd: HWND, idx: usize, pref: &str) {
+    let found = RT.with(|c| {
+        let guard = c.borrow();
+        let rt = guard.as_ref()?;
+        let snap = rt.state.usage.as_ref()?;
+        let sess = snap.today_sessions.get(idx)?;
+        let mut names: Vec<String> = snap
+            .accounts
+            .iter()
+            .find(|a| a.label.eq_ignore_ascii_case(&sess.agent_label))
+            .map(|a| a.match_items.clone())
+            .unwrap_or_default();
+        if names.is_empty() {
+            names = crate::usage::preferred_item_names(&sess.agent_label)
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
+        let mut match_item: Option<ItemConfig> = None;
+        'outer: for name in &names {
+            for p in &rt.state.config.pages {
+                for it in &p.items {
+                    if it.name.eq_ignore_ascii_case(name)
+                        && (!rt.state.config.general.hide_missing || crate::config::item_exists(it))
+                    {
+                        match_item = Some(it.clone());
+                        break 'outer;
+                    }
+                }
+            }
+            for it in &rt.state.config.pinned_extras {
+                if it.name.eq_ignore_ascii_case(name)
+                    && (!rt.state.config.general.hide_missing || crate::config::item_exists(it))
+                {
+                    match_item = Some(it.clone());
+                    break 'outer;
+                }
+            }
+        }
+        Some((match_item, sess.title.clone()))
+    });
+    if let Some((item_opt, title)) = found {
+        if let Some(it) = item_opt {
+            match launch_item(hwnd, &it, pref) {
+                Ok(()) => hide_panel_safe(),
+                Err(e) => set_err(hwnd, e),
+            }
+        } else if copy_text_to_clipboard(hwnd, &title).is_ok() {
+            hide_panel_safe();
+        }
     }
 }
 
@@ -787,6 +847,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 Reload,
                 EditConfig(std::path::PathBuf),
                 Launch(ItemConfig),
+                Session(usize),
                 Terminal(String),
                 Lock,
                 Check(Check),
@@ -823,6 +884,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
                         .and_then(|u| u.accounts.get(idx))
                         .map(|a| Action::Check(Check::One(a.label.clone())))
                         .unwrap_or(Action::Repaint),
+                    HitTarget::SessionCard(idx) => Action::Session(idx),
                     HitTarget::ClearSearch => {
                         rt.state.search_query.clear();
                         rt.state.rebuild_displayed();
@@ -870,6 +932,15 @@ pub unsafe extern "system" fn panel_wnd_proc(
                     let _ = open_in_editor(hwnd, &p);
                 }
                 Action::Launch(item) => launch_item_safe(&item),
+                Action::Session(idx) => {
+                    let pref = RT.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .map(|r| r.state.config.general.terminal.clone())
+                            .unwrap_or_else(|| "pwsh".to_string())
+                    });
+                    open_session_agent(hwnd, idx, &pref);
+                }
                 Action::Check(check) => spawn_usage_fetch(check),
                 Action::Terminal(pref) => {
                     let _ = launch_terminal(hwnd, &pref, "", "");

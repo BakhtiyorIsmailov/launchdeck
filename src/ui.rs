@@ -82,6 +82,7 @@ pub enum HitTarget {
     Nav(usize),
     Card(usize),
     UsageCard(usize),
+    SessionCard(usize),
     HeaderBtn(HeaderButton),
     FooterBtn(FooterButton),
     SearchBox,
@@ -125,6 +126,7 @@ pub struct PanelLayout {
     pub page_banner: Option<(String, RectF)>,
     pub usage_fleet_strip: Option<RectF>,
     pub usage_cards: Vec<(usize, RectF)>,
+    pub session_cards: Vec<(usize, RectF)>,
     pub sections: Vec<SectionLayout>,
     pub cards: Vec<CardLayout>,
     pub footer_btns: [(FooterButton, RectF); 4],
@@ -384,6 +386,28 @@ impl AppState {
                 accent: p.accent.clone(),
                 items,
             });
+            if p.id == "tokengauge" && self.config.general.show_today_sessions {
+                pages.push(VirtualPage {
+                    id: "__sessions__".to_string(),
+                    title: "Sessions".to_string(),
+                    subtitle: "AI agent sessions used today · Click any session to open its agent".to_string(),
+                    icon: "chat".to_string(),
+                    accent: "#38BDF8".to_string(),
+                    items: Vec::new(),
+                });
+            }
+        }
+        if self.config.general.show_today_sessions
+            && !pages.iter().any(|p| p.id == "__sessions__")
+        {
+            pages.push(VirtualPage {
+                id: "__sessions__".to_string(),
+                title: "Sessions".to_string(),
+                subtitle: "AI agent sessions used today · Click any session to open its agent".to_string(),
+                icon: "chat".to_string(),
+                accent: "#38BDF8".to_string(),
+                items: Vec::new(),
+            });
         }
 
         if !self.shelf.items.is_empty() {
@@ -497,6 +521,7 @@ impl AppState {
         };
         push("Weather City", city_sub, "weather_refresh", "CT", "#38BDF8", "Island & Widgets");
         push("AI Limit LEDs", format!("Status: {} · Quotas in Island", onoff(g.show_island_limits)), "show_island_limits", onoff(g.show_island_limits), acc(g.show_island_limits), "Island & Widgets");
+        push("Today's Sessions", format!("Status: {} · Sessions tab & search", onoff(g.show_today_sessions)), "show_today_sessions", onoff(g.show_today_sessions), acc(g.show_today_sessions), "Island & Widgets");
 
         // Appearance & Display
         let theme_label = THEME_NAMES
@@ -649,6 +674,41 @@ impl AppState {
                     "#EF4444",
                     false,
                 ));
+            }
+        } else if self.config.general.show_today_sessions
+            && (q == "sessions" || q == "today" || q.starts_with("sessions ") || q.starts_with("today "))
+        {
+            let filt = raw_q
+                .split_once(' ')
+                .map(|(_, r)| r.trim().to_lowercase())
+                .unwrap_or_default();
+            if let Some(snap) = &self.usage {
+                for (i, s) in snap.today_sessions.iter().enumerate() {
+                    let hay = format!("{} {} {}", s.title, s.agent_label, s.workspace).to_lowercase();
+                    if filt.is_empty() || hay.contains(&filt) {
+                        let age = fmt_age(s.updated_at).map(|a| format!(" · {a}")).unwrap_or_default();
+                        let ws = if s.workspace.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", s.workspace)
+                        };
+                        let acc_col = match s.provider.as_str() {
+                            "claude" => "#D97757",
+                            "codex" => "#10A37F",
+                            "antigravity" => "#7C5CFF",
+                            "opencode" => "#60A5FA",
+                            _ => "#94A3B8",
+                        };
+                        items.push(action_item(
+                            s.title.clone(),
+                            format!("{}{ws}{age}", s.agent_label),
+                            format!("action:session:{i}"),
+                            &crate::sessions::session_badge(&s.provider, &s.agent_label),
+                            acc_col,
+                            false,
+                        ));
+                    }
+                }
             }
         } else if self.config.general.clipboard_history && (q == "clip" || q.starts_with("clip ")) {
             let filt = raw_q.get(5..).unwrap_or("").trim().to_lowercase();
@@ -819,6 +879,7 @@ impl AppState {
         let mut sections = Vec::new();
         let mut cards = Vec::new();
         let mut usage_cards = Vec::new();
+        let mut session_cards = Vec::new();
         let mut usage_fleet_strip: Option<RectF> = None;
         let mut cur_y = CONTENT_PAD_TOP;
         let searching = !self.search_query.trim().is_empty();
@@ -856,6 +917,14 @@ impl AppState {
                     }
                     parts.push("Click to refresh · Right-click to open".to_string());
                     parts.join("  ·  ")
+                }),
+                "__sessions__" => self.usage.as_ref().map(|snap| {
+                    let n = snap.today_sessions.len();
+                    if n == 0 {
+                        "No AI agent sessions recorded today yet · Refresh to rescan".to_string()
+                    } else {
+                        format!("{n} active today (since midnight) · Click any session to open its agent")
+                    }
                 }),
                 _ => None,
             };
@@ -906,6 +975,29 @@ impl AppState {
                         }
                         let urows = (snap.accounts.len() + ucols - 1) / ucols;
                         cur_y += (urows as f32) * (ucard_h + 6.0) + 8.0;
+                    }
+                }
+            } else if active_id == "__sessions__" {
+                if let Some(snap) = &self.usage {
+                    if self.config.general.show_today_sessions && !snap.today_sessions.is_empty() {
+                        sections.push(SectionLayout {
+                            title: format!("Used today ({})", snap.today_sessions.len()),
+                            y: cur_y,
+                        });
+                        cur_y += SECTION_H;
+                        let scols = if avail_w >= 1020.0 { 3usize } else { 2usize };
+                        let sgap = 10.0;
+                        let scard_h = 46.0;
+                        let scard_w = ((avail_w - sgap * (scols.saturating_sub(1) as f32)) / scols as f32).max(160.0);
+                        for sidx in 0..snap.today_sessions.len() {
+                            let col = sidx % scols;
+                            let row = sidx / scols;
+                            let x = content_rect.x + CONTENT_PAD_X + (col as f32) * (scard_w + sgap);
+                            let y = cur_y + (row as f32) * (scard_h + 8.0);
+                            session_cards.push((sidx, RectF::new(x, y, scard_w, scard_h)));
+                        }
+                        let srows = (snap.today_sessions.len() + scols - 1) / scols;
+                        cur_y += (srows as f32) * (scard_h + 8.0) + 8.0;
                     }
                 }
             }
@@ -1011,6 +1103,7 @@ impl AppState {
             page_banner,
             usage_fleet_strip,
             usage_cards,
+            session_cards,
             sections,
             cards,
             footer_btns: footer_arr,
@@ -1067,6 +1160,11 @@ impl AppState {
             for (uidx, urect) in &self.layout.usage_cards {
                 if lx >= urect.x && lx <= urect.right() && cy >= urect.y && cy <= urect.bottom() {
                     return HitTarget::UsageCard(*uidx);
+                }
+            }
+            for (sidx, srect) in &self.layout.session_cards {
+                if lx >= srect.x && lx <= srect.right() && cy >= srect.y && cy <= srect.bottom() {
+                    return HitTarget::SessionCard(*sidx);
                 }
             }
             for card in &self.layout.cards {

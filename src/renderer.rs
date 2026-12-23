@@ -6,9 +6,10 @@ use crate::ui::{
     compute_island_bands, AppState, FooterButton, HeaderButton, HitTarget, RectF, FOOTER_H,
     HEADER_H, SIDEBAR_W,
 };
+use crate::sessions::session_badge;
 use crate::usage::{
     fmt_age, fmt_pct, fmt_tokens, island_pills, match_account_for_item, time_until_short_at,
-    unix_now, AccountUsage, BarKind, UsageSnapshot,
+    unix_now, AccountUsage, AgentSession, BarKind, UsageSnapshot,
 };
 use crate::weather::{local_clock_strings, WeatherIcon};
 use std::mem::size_of;
@@ -656,6 +657,12 @@ impl Renderer {
                 self.draw_line(cx + 1.0, cy, cx - 4.5, cy + 5.0, c, 1.6);
                 self.draw_line(cx - 4.5, cy + 5.0, cx + 4.5, cy + 5.0, c, 1.6);
             }
+            "chat" => {
+                self.stroke_round(RectF::new(cx - 5.6, cy - 4.6, 11.2, 8.2), 2.4, c, 1.4);
+                self.draw_line(cx - 2.6, cy + 3.6, cx - 4.2, cy + 5.8, c, 1.4);
+                self.draw_line(cx - 4.2, cy + 5.8, cx - 0.6, cy + 3.6, c, 1.4);
+                self.draw_line(cx - 2.8, cy - 0.8, cx + 2.8, cy - 0.8, c, 1.2);
+            }
             "doc" => {
                 self.stroke_round(RectF::new(cx - 4.8, cy - 5.8, 9.6, 11.6), 1.6, c, 1.4);
                 self.draw_line(cx - 2.5, cy - 2.0, cx + 2.5, cy - 2.0, c, 1.2);
@@ -790,6 +797,8 @@ impl Renderer {
             Some(("SET", with_alpha(accent, 0.20), theme.text_secondary))
         } else if item.target.starts_with("action:city:") {
             Some(("CITY", with_alpha(theme.status_share, 0.22), theme.text_primary))
+        } else if item.target.starts_with("action:session:") {
+            Some(("SES", with_alpha(accent, 0.24), theme.text_primary))
         } else if item.target.starts_with("action:media:") {
             Some(("PLAY", with_alpha(theme.status_ok, 0.22), theme.text_primary))
         } else {
@@ -1029,6 +1038,75 @@ impl Renderer {
                 status_text_color(theme, bar.bar_kind),
             );
         }
+    }
+
+    fn draw_session_card(
+        &self,
+        state: &AppState,
+        theme: &Theme,
+        sess: &AgentSession,
+        rect: RectF,
+        idx: usize,
+    ) {
+        let hovered = state.hover == HitTarget::SessionCard(idx);
+        let accent_hex = match sess.provider.as_str() {
+            "claude" => "#D97757",
+            "codex" => "#10A37F",
+            "antigravity" => "#7C5CFF",
+            "opencode" => "#60A5FA",
+            _ => "#94A3B8",
+        };
+        let accent = parse_hex_color(accent_hex, theme.accent);
+        self.fill_round(
+            rect,
+            8.0,
+            if hovered {
+                theme.card_hover
+            } else {
+                theme.card_bg
+            },
+        );
+        if !theme.is_light {
+            self.fill_round(
+                RectF::new(rect.x + 10.0, rect.y + 1.0, (rect.w - 20.0).max(8.0), 0.9),
+                0.45,
+                with_alpha(theme.island_highlight, if hovered { 0.55 } else { 0.24 }),
+            );
+        }
+        self.stroke_round(
+            rect,
+            8.0,
+            if hovered {
+                with_alpha(accent, 0.78)
+            } else {
+                theme.card_border
+            },
+            if hovered { 1.25 } else { 1.0 },
+        );
+        let badge = session_badge(&sess.provider, &sess.agent_label);
+        let pill_w = 28.0;
+        let pill = RectF::new(rect.right() - pill_w - 9.0, rect.y + 7.5, pill_w, 16.0);
+        self.fill_round(pill, 4.5, with_alpha(accent, if theme.is_light { 0.16 } else { 0.24 }));
+        self.draw_text(&badge, &self.fmt_pill, pill, if theme.is_light { accent } else { theme.text_primary });
+
+        self.fill_round(RectF::new(rect.x + 6.0, rect.y + 10.0, 2.5, rect.h - 20.0), 1.25, accent);
+        let tx = rect.x + 15.0;
+        let title_w = (pill.x - tx - 8.0).max(40.0);
+        self.draw_text(&sess.title, &self.fmt_card_title, RectF::new(tx, rect.y + 4.5, title_w, 19.0), theme.text_primary);
+
+        let mut meta = vec![sess.agent_label.clone()];
+        if !sess.workspace.is_empty() && !sess.workspace.eq_ignore_ascii_case(&sess.title) {
+            meta.push(sess.workspace.clone());
+        }
+        if let Some(age) = fmt_age(sess.updated_at) {
+            meta.push(age);
+        }
+        self.draw_text_tnum(
+            &meta.join(" · "),
+            &self.fmt_card_sub,
+            RectF::new(tx, rect.y + 23.0, (rect.right() - tx - 10.0).max(40.0), 16.0),
+            theme.text_secondary,
+        );
     }
 
     pub fn render_panel(&mut self, hdc: HDC, px_w: i32, px_h: i32, state: &AppState) {
@@ -1292,11 +1370,16 @@ impl Renderer {
             );
         }
 
-        if state.displayed_items.is_empty() && state.layout.usage_cards.is_empty() {
+        if state.displayed_items.is_empty()
+            && state.layout.usage_cards.is_empty()
+            && state.layout.session_cards.is_empty()
+        {
             let msg = if searching {
                 "No matching apps or commands found."
             } else if state.active_page == 0 {
                 "No pinned items yet. Right-click any tile and choose Pin."
+            } else if state.pages.get(state.active_page).is_some_and(|p| p.id == "__sessions__") {
+                "No AI agent sessions recorded today yet."
             } else {
                 "No items in this page yet."
             };
@@ -1374,6 +1457,15 @@ impl Renderer {
                     }
                     if let Some(acc) = snap.accounts.get(uidx) {
                         self.draw_usage_card(state, &theme, snap, acc, draw_r, uidx, now);
+                    }
+                }
+                for &(sidx, srect) in &state.layout.session_cards {
+                    let draw_r = RectF::new(srect.x, cr.y + srect.y - sy, srect.w, srect.h);
+                    if draw_r.bottom() < cr.y || draw_r.y > cr.bottom() {
+                        continue;
+                    }
+                    if let Some(sess) = snap.today_sessions.get(sidx) {
+                        self.draw_session_card(state, &theme, sess, draw_r, sidx);
                     }
                 }
             }
@@ -1948,6 +2040,11 @@ impl Renderer {
             }
             if !state.shelf.items.is_empty() {
                 footer_parts.push(format!("Shelf: {}", state.shelf.items.len()));
+            }
+            if state.config.general.show_today_sessions {
+                if let Some(n) = state.usage.as_ref().map(|s| s.today_sessions.len()).filter(|&n| n > 0) {
+                    footer_parts.push(format!("Sessions: {n}"));
+                }
             }
             if state.usage_loading {
                 footer_parts.push("Updating…".to_string());

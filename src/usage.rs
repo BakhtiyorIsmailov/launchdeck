@@ -31,6 +31,15 @@ pub struct AccountUsage {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct AgentSession {
+    pub title: String,
+    pub agent_label: String,
+    pub provider: String,
+    pub workspace: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct UsageSnapshot {
     pub online: bool,
     pub warning_pct: f64,
@@ -49,6 +58,8 @@ pub struct UsageSnapshot {
     pub captured_at: i64,
     /// True when showing cached readings before the initial log scan finishes.
     pub from_cache_only: bool,
+    /// AI agent sessions active today (local midnight onward), newest first.
+    pub today_sessions: Vec<AgentSession>,
 }
 
 /// Ordered by severity so the worst of several windows can be picked with `max`.

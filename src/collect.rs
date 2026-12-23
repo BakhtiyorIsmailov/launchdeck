@@ -9,8 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{atomic_write, expand_env, MonitorAccount, MonitorConfig};
 use crate::json::{parse_json, Json};
+use crate::sessions::collect_today_sessions;
 use crate::sqlite;
-use crate::usage::{civil_from_days, days_from_civil, AccountUsage, UsageSnapshot, WindowUsage};
+use crate::usage::{civil_from_days, days_from_civil, AccountUsage, AgentSession, UsageSnapshot, WindowUsage};
 
 const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
@@ -350,7 +351,7 @@ pub fn load_cached_snapshot(cfg: &MonitorConfig, dir: &Path) -> Option<UsageSnap
             tally: Tally::default(),
         })
         .collect();
-    let mut snap = snapshot(cfg, &scanned, &readings, "");
+    let mut snap = snapshot(cfg, &scanned, &readings, &[], "");
     snap.from_cache_only = true;
     Some(snap)
 }
@@ -1185,7 +1186,13 @@ fn offset_of(cfg: &MonitorConfig) -> i64 {
     (cfg.utc_offset_hours * HOUR as f64) as i64
 }
 
-fn snapshot(cfg: &MonitorConfig, scanned: &[Scanned], readings: &[Reading], note: &str) -> UsageSnapshot {
+fn snapshot(
+    cfg: &MonitorConfig,
+    scanned: &[Scanned],
+    readings: &[Reading],
+    sessions: &[AgentSession],
+    note: &str,
+) -> UsageSnapshot {
     let now = now_secs();
     let starts = window_starts(now, offset_of(cfg));
     let active = cfg.token_basis.eq_ignore_ascii_case("active");
@@ -1207,6 +1214,7 @@ fn snapshot(cfg: &MonitorConfig, scanned: &[Scanned], readings: &[Reading], note
         note: note.to_string(),
         captured_at,
         from_cache_only: false,
+        today_sessions: sessions.to_vec(),
         ..Default::default()
     };
     for (s, u) in scanned.iter().zip(&used) {
@@ -1352,8 +1360,9 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
         .collect();
 
     let mut problems = Vec::new();
+    let sessions = collect_today_sessions(&accounts, offset, now);
     for acc in due {
-        publish(snapshot(cfg, &scanned, &readings, &format!("Checking {}…", acc.label)));
+        publish(snapshot(cfg, &scanned, &readings, &sessions, &format!("Checking {}…", acc.label)));
         let result = if acc.kind == "claude" {
             check_claude(&acc.label, offset)
         } else {
@@ -1376,5 +1385,5 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
     if readings_dirty {
         save_cache(dir, &readings);
     }
-    publish(snapshot(cfg, &scanned, &readings, &problems.join("  ·  ")));
+    publish(snapshot(cfg, &scanned, &readings, &sessions, &problems.join("  ·  ")));
 }

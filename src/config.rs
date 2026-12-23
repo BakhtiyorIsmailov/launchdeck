@@ -163,6 +163,8 @@ pub struct GeneralConfig {
     pub weather_refresh_mins: u32,
     /// Show AI quota LEDs / bars inside the Dynamic Island.
     pub show_island_limits: bool,
+    /// Show today's active AI agent sessions on the Limits page and `sessions` search.
+    pub show_today_sessions: bool,
     /// Show the built-in one-click Settings page in the sidebar.
     pub show_settings_page: bool,
 }
@@ -266,6 +268,7 @@ impl Default for GeneralConfig {
             weather_unit: "celsius".to_string(),
             weather_refresh_mins: 30,
             show_island_limits: true,
+            show_today_sessions: true,
             show_settings_page: true,
         }
     }
