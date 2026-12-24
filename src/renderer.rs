@@ -9,7 +9,7 @@ use crate::ui::{
 use crate::news::NewsItem;
 use crate::sessions::session_badge;
 use crate::usage::{
-    fmt_age, fmt_pct, fmt_tokens, island_pills, match_account_for_item, time_until_short_at,
+    fmt_age, fmt_pct, fmt_tokens, island_dual_pills, island_pills, match_account_for_item, time_until_short_at,
     unix_now, AccountUsage, AgentSession, BarKind, UsageSnapshot,
 };
 use crate::weather::{local_clock_strings, WeatherIcon};
@@ -2155,62 +2155,113 @@ impl Renderer {
                 }
             }
 
-            // AI Limits section
+            // AI Limits section: stacked 5H (hourly, above) and 7D (weekly, below) for every account
             if bands.show_limits && !pills.is_empty() {
+                let dual = state
+                    .usage
+                    .as_ref()
+                    .filter(|s| s.online)
+                    .map(island_dual_pills)
+                    .unwrap_or_default();
+                let top_dual: Vec<_> = dual.iter().filter(|p| p.short == "CL" || p.short == "CX").collect();
+                let ag_dual: Vec<_> = dual.iter().filter(|p| p.short != "CL" && p.short != "CX").collect();
                 let ly = bands.limits_y;
-                let top_pills: Vec<_> = pills.iter().filter(|p| p.0 == "CL" || p.0 == "CX").collect();
-                let ag_pills: Vec<_> = pills.iter().filter(|p| p.0 != "CL" && p.0 != "CX").collect();
+
+                let fg_for = |kind: BarKind| match kind {
+                    BarKind::Critical => theme.text_crit,
+                    BarKind::Warning => theme.text_warn,
+                    BarKind::Ok => theme.island_text,
+                    BarKind::Share => theme.island_muted,
+                };
+                let draw_win_row = |x: f32, w: f32, y: f32, lbl: &str, lbl_w: f32, val_w: f32, bar_h: f32, bar: &crate::usage::IslandWindowBar| {
+                    self.draw_text_on(
+                        &rt,
+                        &brush,
+                        lbl,
+                        &self.fmt_pill,
+                        RectF::new(x, y, lbl_w, 12.0),
+                        theme.island_muted,
+                        false,
+                    );
+                    let bx = x + lbl_w + 3.0;
+                    let bw = (w - lbl_w - val_w - 6.0).max(18.0);
+                    let by = y + (12.0 - bar_h) * 0.5;
+                    fill_rr(&rt, &brush, RectF::new(bx, by, bw, bar_h), bar_h * 0.5, theme.track_bg);
+                    if bar.frac > 0.005 {
+                        fill_rr(
+                            &rt,
+                            &brush,
+                            RectF::new(bx, by, (bw * bar.frac).max(bar_h), bar_h),
+                            bar_h * 0.5,
+                            bar_color(&theme, bar.kind),
+                        );
+                    }
+                    self.draw_text_on(
+                        &rt,
+                        &brush,
+                        &bar.label,
+                        &self.fmt_pill,
+                        RectF::new(bx + bw + 3.0, y, val_w, 12.0),
+                        fg_for(bar.kind),
+                        true,
+                    );
+                };
 
                 let r1_x = if bands.show_top_bar || bands.show_media { inner_x } else { gx + 18.0 };
                 let r1_w = (pill.right() - 14.0 - r1_x).max(100.0);
-                if !top_pills.is_empty() {
-                    let gap = 12.0;
-                    let cw = (r1_w - gap * (top_pills.len() as f32 - 1.0)) / (top_pills.len() as f32);
-                    for (i, (short, tag, val, frac, kind)) in top_pills.iter().enumerate() {
-                        let col = bar_color(&theme, *kind);
+                if !top_dual.is_empty() {
+                    let gap = 14.0;
+                    let cw = (r1_w - gap * (top_dual.len() as f32 - 1.0)) / (top_dual.len() as f32);
+                    for (i, acc) in top_dual.iter().enumerate() {
                         let cx = r1_x + (i as f32) * (cw + gap);
-                        let text = if tag.is_empty() {
-                            format!("{short} {val}")
-                        } else {
-                            format!("{short} {tag} {val}")
-                        };
-                        let fg = match kind {
-                            BarKind::Critical => theme.text_crit,
-                            BarKind::Warning => theme.text_warn,
-                            BarKind::Ok => theme.island_text,
-                            BarKind::Share => theme.island_muted,
-                        };
-                        self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, ly + 2.0, cw, 13.0), fg, true);
-                        let by = ly + 17.0;
-                        fill_rr(&rt, &brush, RectF::new(cx, by, cw, 3.5), 1.75, theme.track_bg);
-                        if *frac > 0.005 {
-                            fill_rr(&rt, &brush, RectF::new(cx, by, (cw * *frac).max(3.5), 3.5), 1.75, col);
-                        }
+                        self.draw_text_on(
+                            &rt,
+                            &brush,
+                            &acc.title,
+                            &self.fmt_pill,
+                            RectF::new(cx, ly, cw, 12.0),
+                            fg_for(acc.header_kind),
+                            false,
+                        );
+                        draw_win_row(cx, cw, ly + 13.0, "5H", 18.0, 36.0, 3.8, &acc.h5);
+                        draw_win_row(cx, cw, ly + 26.5, "7D", 18.0, 36.0, 3.8, &acc.d7);
                     }
                 }
 
-                fill_rr(&rt, &brush, RectF::new(inner_x, ly + 27.0, inner_w, 1.0), 0.5, theme.divider);
+                if !top_dual.is_empty() && !ag_dual.is_empty() {
+                    fill_rr(&rt, &brush, RectF::new(inner_x, ly + 42.5, inner_w, 1.0), 0.5, theme.divider);
+                }
 
-                if !ag_pills.is_empty() {
-                    let gap = 8.0;
-                    let n = ag_pills.len() as f32;
+                if !ag_dual.is_empty() {
+                    let ag_y = if top_dual.is_empty() { ly } else { ly + 46.5 };
+                    let gap = 10.0;
+                    let n = ag_dual.len() as f32;
                     let cw = (inner_w - gap * (n - 1.0)) / n;
-                    for (i, (short, _tag, val, frac, kind)) in ag_pills.iter().enumerate() {
-                        let col = bar_color(&theme, *kind);
+                    for (i, acc) in ag_dual.iter().enumerate() {
                         let cx = inner_x + (i as f32) * (cw + gap);
-                        let text = format!("{short} {val}");
-                        let fg = match kind {
+                        let hfg = match acc.header_kind {
                             BarKind::Critical => theme.text_crit,
                             BarKind::Warning => theme.text_warn,
                             BarKind::Ok => theme.text_ok,
                             BarKind::Share => theme.island_muted,
                         };
-                        self.draw_text_on(&rt, &brush, &text, &self.fmt_pill, RectF::new(cx, ly + 33.0, cw, 13.0), fg, true);
-                        let by = ly + 48.0;
-                        fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, cw - 2.0, 3.5), 1.75, theme.track_bg);
-                        if *frac > 0.005 {
-                            fill_rr(&rt, &brush, RectF::new(cx + 1.0, by, ((cw - 2.0) * *frac).max(3.5), 3.5), 1.75, col);
+                        if let Some((ref cnote, ckind)) = acc.claude_note {
+                            let left_w = (cw * 0.44).max(26.0);
+                            self.draw_text_on(&rt, &brush, &acc.title, &self.fmt_pill, RectF::new(cx, ag_y, left_w, 12.0), hfg, false);
+                            self.draw_text_on(
+                                &rt,
+                                &brush,
+                                cnote,
+                                &self.fmt_pill,
+                                RectF::new(cx + left_w, ag_y, cw - left_w, 12.0),
+                                fg_for(ckind),
+                                true,
+                            );
+                        } else {
+                            self.draw_text_on(&rt, &brush, &acc.title, &self.fmt_pill, RectF::new(cx, ag_y, cw, 12.0), hfg, false);
                         }
+                        draw_win_row(cx, cw, ag_y + 13.0, "5H", 16.0, 36.0, 3.5, &acc.h5);
+                        draw_win_row(cx, cw, ag_y + 26.5, "7D", 16.0, 36.0, 3.5, &acc.d7);
                     }
                 }
             }

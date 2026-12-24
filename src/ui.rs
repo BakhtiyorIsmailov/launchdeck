@@ -221,7 +221,14 @@ pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
                 .news
                 .as_ref()
                 .is_some_and(|n| n.has_items() || !n.error.is_empty()));
-    let expanded_w = (if show_top || show_media || show_news || show_reminder { 408.0f32 } else { 360.0f32 }).min(max_lw);
+    let expanded_w = (if show_top || show_media || show_news || show_reminder {
+        444.0f32
+    } else if has_pills {
+        420.0f32
+    } else {
+        360.0f32
+    })
+    .min(max_lw);
 
     let pad_y = if g.island_style == "notch" { 0.0 } else { 2.0 };
     let mut y = pad_y + 6.0;
@@ -252,7 +259,10 @@ pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
     if has_pills {
         b.show_limits = true;
         b.limits_y = y;
-        y += 62.0;
+        let dual = state.usage.as_ref().map(crate::usage::island_dual_pills).unwrap_or_default();
+        let has_top_row = dual.iter().any(|p| p.short == "CL" || p.short == "CX");
+        let has_ag_row = dual.iter().any(|p| p.short != "CL" && p.short != "CX");
+        y += if has_top_row && has_ag_row { 90.0 } else { 44.0 };
     }
     if show_news {
         if has_pills || show_top || show_media || show_reminder {

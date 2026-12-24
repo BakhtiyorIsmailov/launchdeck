@@ -549,6 +549,114 @@ pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String,
     (pills, worst)
 }
 
+#[derive(Clone, Debug)]
+pub struct IslandWindowBar {
+    pub label: String,
+    pub frac: f32,
+    pub kind: BarKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct IslandAccountDual {
+    pub short: String,
+    pub title: String,
+    pub header_kind: BarKind,
+    pub h5: IslandWindowBar,
+    pub d7: IslandWindowBar,
+    /// Optional Claude/GPT secondary note for split-pool Antigravity accounts (never affects `header_kind`).
+    pub claude_note: Option<(String, BarKind)>,
+}
+
+/// Dual-window (5H hourly above, 7D weekly below) entries for the expanded Dynamic Island.
+pub fn island_dual_pills(snap: &UsageSnapshot) -> Vec<IslandAccountDual> {
+    let make_bar = |w: &WindowUsage| -> IslandWindowBar {
+        if let (true, Some(left)) = (w.is_quota, w.pct_left) {
+            let clamped = left.clamp(0.0, 100.0);
+            let used = w.pct_used.unwrap_or((100.0 - clamped).clamp(0.0, 100.0));
+            let kind = if used >= snap.critical_pct {
+                BarKind::Critical
+            } else if used >= snap.warning_pct {
+                BarKind::Warning
+            } else {
+                BarKind::Ok
+            };
+            IslandWindowBar {
+                label: fmt_pct(clamped),
+                frac: (clamped / 100.0) as f32,
+                kind,
+            }
+        } else {
+            IslandWindowBar {
+                label: "—".to_string(),
+                frac: 0.0,
+                kind: BarKind::Share,
+            }
+        }
+    };
+
+    let mut entries: Vec<(usize, String, &AccountUsage)> = Vec::new();
+    for acc in &snap.accounts {
+        let base = base_account_label(&acc.label).to_ascii_lowercase();
+        let (rank, short) = if !acc.short_label.trim().is_empty() {
+            let s = acc.short_label.trim().to_ascii_uppercase();
+            let r = match s.as_str() {
+                "CL" => 0,
+                "CX" => 1,
+                _ if s.starts_with('A') => 2,
+                _ => 3,
+            };
+            (r, s)
+        } else {
+            match base.as_str() {
+                "claude code" => (0, "CL".to_string()),
+                "chatgpt codex" => (1, "CX".to_string()),
+                "antigravity 1" | "antigravity" => (2, "A1".to_string()),
+                _ => continue,
+            }
+        };
+        entries.push((rank, short, acc));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    entries
+        .into_iter()
+        .map(|(_rank, short, acc)| {
+            let title = match short.as_str() {
+                "CL" => "Claude".to_string(),
+                "CX" => "Codex".to_string(),
+                _ => short.clone(),
+            };
+            if let Some([g5, g7, c5, c7]) = &acc.split_pools {
+                let h5 = make_bar(g5);
+                let d7 = make_bar(g7);
+                // Main header indicator strictly follows Gemini's own 5H/7D limits.
+                let header_kind = h5.kind.max(d7.kind);
+                let claude_note = [c5, c7]
+                    .iter()
+                    .filter(|w| w.is_quota)
+                    .filter_map(|w| w.pct_left.map(|l| (l.clamp(0.0, 100.0), w.pct_used.unwrap_or(100.0 - l.clamp(0.0, 100.0)))))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(left, used)| {
+                        let kind = if used >= snap.critical_pct {
+                            BarKind::Critical
+                        } else if used >= snap.warning_pct {
+                            BarKind::Warning
+                        } else {
+                            BarKind::Ok
+                        };
+                        (format!("C{}", fmt_pct(left).trim_end_matches('%')), kind)
+                    });
+                IslandAccountDual { short, title, header_kind, h5, d7, claude_note }
+            } else {
+                let h5 = make_bar(&acc.five_hour);
+                let d7 = make_bar(&acc.weekly);
+                let header_kind = h5.kind.max(d7.kind);
+                IslandAccountDual { short, title, header_kind, h5, d7, claude_note: None }
+            }
+        })
+        .collect()
+}
+
 /// Human-friendly short age label (e.g. "just now", "4m ago", "2h ago").
 pub fn fmt_age(captured_at: i64) -> Option<String> {
     if captured_at <= 0 {
