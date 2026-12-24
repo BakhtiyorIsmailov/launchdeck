@@ -1921,15 +1921,18 @@ impl Renderer {
             );
         }
 
+        let toast_view = !open && !hovered && morph < 0.05 && state.island_toast.is_some();
         let body_col = if open {
             theme.island_bg_open
-        } else if hovered || morph > 0.05 {
+        } else if toast_view || hovered || morph > 0.05 {
             theme.island_bg_hover
         } else {
             theme.island_bg
         };
         let rim = if open {
             with_alpha(rgb(124, 92, 255), 0.78)
+        } else if toast_view {
+            with_alpha(theme.status_ok, 0.72)
         } else if state.timer.is_active() {
             with_alpha(theme.status_warn, 0.72)
         } else if (hovered || morph > 0.5) && worst >= BarKind::Warning {
@@ -1963,8 +1966,49 @@ impl Renderer {
         let expanded_view = !open
             && morph >= 0.68
             && (bands.show_top_bar || bands.show_media || bands.show_reminder || bands.show_news || !pills.is_empty());
-        let show_compact = !open && morph < 0.35;
+        let show_compact = !open && !toast_view && morph < 0.35;
 
+        if toast_view {
+            if let Some((ref badge, ref title)) = state.island_toast {
+                let mid_y = pill.y + pill.h * 0.5;
+                let cx = pill.x + 19.0;
+                // Emerald check badge (crisp vector lines, zero emoji fallback).
+                fill_rr(&rt, &brush, RectF::new(cx - 8.5, mid_y - 8.5, 17.0, 17.0), 8.5, with_alpha(theme.status_ok, 0.22));
+                fill_rr(&rt, &brush, RectF::new(cx - 6.0, mid_y - 6.0, 12.0, 12.0), 6.0, theme.status_ok);
+                unsafe {
+                    brush.SetColor(&rgb(12, 18, 14));
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: cx - 2.9, y: mid_y + 0.1 },
+                        D2D_POINT_2F { x: cx - 0.8, y: mid_y + 2.3 },
+                        &brush,
+                        1.6,
+                        None,
+                    );
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: cx - 0.8, y: mid_y + 2.3 },
+                        D2D_POINT_2F { x: cx + 3.1, y: mid_y - 2.2 },
+                        &brush,
+                        1.6,
+                        None,
+                    );
+                }
+                let bx = cx + 14.0;
+                let badge_rect = RectF::new(bx, mid_y - 8.5, 26.0, 17.0);
+                fill_rr(&rt, &brush, badge_rect, 5.0, with_alpha(theme.island_text, 0.12));
+                self.draw_text_on(&rt, &brush, badge, &self.fmt_pill, badge_rect, theme.text_ok, false);
+                let tx = bx + 33.0;
+                let tw = (pill.right() - 14.0 - tx).max(40.0);
+                self.draw_text_on(
+                    &rt,
+                    &brush,
+                    title,
+                    &self.fmt_card_sub,
+                    RectF::new(tx, pill.y, tw, pill.h),
+                    theme.island_text,
+                    false,
+                );
+            }
+        }
         let gx = pill.x + if expanded_view { 14.0 } else { 8.0 };
         let g_sq = if expanded_view { 4.3 } else { 3.5 };
         let g_gap = if expanded_view { 5.6 } else { 4.5 };
@@ -1976,12 +2020,16 @@ impl Renderer {
         };
         let g_rad = if expanded_view { 1.1 } else { 0.9 };
         let glyph_white = if theme.is_light { rgb(30, 41, 59) } else { rgb(243, 245, 250) };
-        fill_rr(&rt, &brush, RectF::new(gx, gy, g_sq, g_sq), g_rad, glyph_white);
-        fill_rr(&rt, &brush, RectF::new(gx + g_gap, gy, g_sq, g_sq), g_rad, rgb(124, 92, 255));
-        fill_rr(&rt, &brush, RectF::new(gx, gy + g_gap, g_sq, g_sq), g_rad, rgb(96, 165, 250));
-        fill_rr(&rt, &brush, RectF::new(gx + g_gap, gy + g_gap, g_sq, g_sq), g_rad, glyph_white);
+        if !toast_view {
+            fill_rr(&rt, &brush, RectF::new(gx, gy, g_sq, g_sq), g_rad, glyph_white);
+            fill_rr(&rt, &brush, RectF::new(gx + g_gap, gy, g_sq, g_sq), g_rad, rgb(124, 92, 255));
+            fill_rr(&rt, &brush, RectF::new(gx, gy + g_gap, g_sq, g_sq), g_rad, rgb(96, 165, 250));
+            fill_rr(&rt, &brush, RectF::new(gx + g_gap, gy + g_gap, g_sq, g_sq), g_rad, glyph_white);
+        }
 
-        if expanded_view {
+        if toast_view {
+            // already rendered above
+        } else if expanded_view {
             let inner_x = pill.x + 14.0;
             let inner_w = (pill.w - 28.0).max(120.0);
 

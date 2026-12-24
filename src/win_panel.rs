@@ -741,7 +741,9 @@ pub unsafe extern "system" fn panel_wnd_proc(
             });
             if let Some(app_icon) = info {
                 for ev in events {
-                    show_tray_notification(hwnd, app_icon, &format!("{} · Done", ev.agent), &ev.title);
+                    if !crate::win_edge::show_island_toast_safe(ev.agent.clone(), ev.title.clone()) {
+                        show_tray_notification(hwnd, app_icon, &format!("{} · Done", ev.agent), &ev.title);
+                    }
                 }
                 spawn_usage_fetch(Check::Passive);
             }

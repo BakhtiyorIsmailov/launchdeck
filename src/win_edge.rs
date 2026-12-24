@@ -37,6 +37,8 @@ const TIMER_CLOCK: usize = 4;
 const TIMER_MEDIA_REFRESH: usize = 5;
 const TIMER_REMINDER: usize = 6;
 const TIMER_TICKER: usize = 7;
+const TIMER_TOAST: usize = 8;
+const TOAST_MS: u32 = 4200;
 
 const IDLE_PILL_H: f32 = 28.0;
 
@@ -241,9 +243,21 @@ pub fn compute_edge_placement(rt: &mut Runtime) -> EdgePlacement {
         let pill_lh = idle_h + (exp_h - idle_h) * morph;
 
         // While animating or expanded, size HWND to max width so the single backing DIB never reallocates.
+        // While showing an AI-done toast at rest, expand cleanly to a compact pill straight from the Island.
         // At pure rest (`morph == 0.0`), shrink HWND to the tight capsule so zero transparent pixels block clicks.
-        let win_lw = if morph > 0.001 { exp_w } else { idle_w };
-        let win_lh = if morph > 0.001 { exp_h } else { idle_h };
+        let showing_toast = !rt.state.panel_visible
+            && !rt.state.edge_hovered
+            && morph < 0.05
+            && rt.state.island_toast.is_some();
+        let (pill_lw, pill_lh, win_lw, win_lh) = if showing_toast {
+            let tw = 304.0f32.min(max_lw);
+            let th = 40.0f32;
+            (tw, th, tw, th)
+        } else if morph > 0.001 {
+            (pill_lw, pill_lh, exp_w, exp_h)
+        } else {
+            (pill_lw, pill_lh, idle_w, idle_h)
+        };
         let px_w = (win_lw * scale).round() as i32;
         let px_h = (win_lh * scale).round() as i32;
         let x = (work.left + work.right - px_w) / 2;
@@ -508,6 +522,36 @@ pub fn toggle_pomo_timer_safe() {
     }
 }
 
+/// Shows a sleek iPhone-style alert straight out of the Dynamic Island.
+/// Returns `true` if handled by Island mode (including silent skip in fullscreen); `false` to fall back to tray toast.
+pub fn show_island_toast_safe(agent: String, title: String) -> bool {
+    let info = RT.with(|c| {
+        let mut guard = c.borrow_mut();
+        let rt = guard.as_mut()?;
+        if rt.state.config.general.edge_button != EdgePosition::Island {
+            return None;
+        }
+        let (target_mon, _) = resolve_monitor_work_area(&rt.state.config.general.island_monitor, None);
+        if !rt.state.panel_visible && is_foreground_fullscreen(rt.panel_hwnd, rt.edge_hwnd, target_mon) {
+            return Some((HWND::default(), true));
+        }
+        rt.state.island_toast = Some((agent, title));
+        Some((rt.edge_hwnd, false))
+    });
+    match info {
+        None => false,
+        Some((_, true)) => true,
+        Some((hwnd, false)) => {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_TOAST);
+                let _ = SetTimer(hwnd, TIMER_TOAST, TOAST_MS, None);
+            }
+            position_edge_safe();
+            true
+        }
+    }
+}
+
 pub fn stop_pomo_timer_safe() {
     let edge_hwnd = RT.with(|c| {
         let mut guard = c.borrow_mut();
@@ -609,6 +653,15 @@ pub unsafe extern "system" fn edge_wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_REMINDER);
                     let _ = MessageBeep(0x40);
                     sync_reminder_timer();
+                    position_edge_safe();
+                }
+                TIMER_TOAST => {
+                    let _ = KillTimer(hwnd, TIMER_TOAST);
+                    RT.with(|c| {
+                        if let Some(rt) = c.borrow_mut().as_mut() {
+                            rt.state.island_toast = None;
+                        }
+                    });
                     position_edge_safe();
                 }
                 TIMER_TICKER => {
@@ -930,6 +983,15 @@ pub unsafe extern "system" fn edge_wnd_proc(
                 let mut guard = c.borrow_mut();
                 let rt = guard.as_mut()?;
                 if rt.state.config.general.edge_button == EdgePosition::Island {
+                    let was_toast = rt.state.island_toast.take().is_some();
+                    if was_toast {
+                        let _ = KillTimer(hwnd, TIMER_TOAST);
+                        if let Some(idx) = rt.state.pages.iter().position(|p| p.id == "__sessions__") {
+                            rt.state.active_page = idx;
+                            rt.state.search_query.clear();
+                            rt.state.rebuild_displayed();
+                        }
+                    }
                     rt.state.island_morph = 0.0;
                     rt.state.island_leave_pending = false;
                     rt.state.edge_hovered = false;

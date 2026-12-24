@@ -182,6 +182,8 @@ pub struct AppState {
     pub island_morph: f32,
     pub island_target_expanded: bool,
     pub island_leave_pending: bool,
+    /// Temporary iPhone-style Dynamic Island completion toast: `(short_badge, title)`.
+    pub island_toast: Option<(String, String)>,
     pub last_panel_dims: (f32, f32),
 }
 
@@ -358,6 +360,7 @@ impl AppState {
             island_morph: 0.0,
             island_target_expanded: false,
             island_leave_pending: false,
+            island_toast: None,
             last_panel_dims: dims,
         };
         s.rebuild_pages();
