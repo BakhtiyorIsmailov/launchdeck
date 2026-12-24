@@ -563,8 +563,6 @@ pub struct IslandAccountDual {
     pub header_kind: BarKind,
     pub h5: IslandWindowBar,
     pub d7: IslandWindowBar,
-    /// Optional Claude/GPT secondary note for split-pool Antigravity accounts (never affects `header_kind`).
-    pub claude_note: Option<(String, BarKind)>,
 }
 
 /// Dual-window (5H hourly above, 7D weekly below) entries for the expanded Dynamic Island.
@@ -626,32 +624,17 @@ pub fn island_dual_pills(snap: &UsageSnapshot) -> Vec<IslandAccountDual> {
                 "CX" => "Codex".to_string(),
                 _ => short.clone(),
             };
-            if let Some([g5, g7, c5, c7]) = &acc.split_pools {
+            if let Some([g5, g7, _c5, _c7]) = &acc.split_pools {
                 let h5 = make_bar(g5);
                 let d7 = make_bar(g7);
                 // Main header indicator strictly follows Gemini's own 5H/7D limits.
                 let header_kind = h5.kind.max(d7.kind);
-                let claude_note = [c5, c7]
-                    .iter()
-                    .filter(|w| w.is_quota)
-                    .filter_map(|w| w.pct_left.map(|l| (l.clamp(0.0, 100.0), w.pct_used.unwrap_or(100.0 - l.clamp(0.0, 100.0)))))
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(left, used)| {
-                        let kind = if used >= snap.critical_pct {
-                            BarKind::Critical
-                        } else if used >= snap.warning_pct {
-                            BarKind::Warning
-                        } else {
-                            BarKind::Ok
-                        };
-                        (format!("C{}", fmt_pct(left).trim_end_matches('%')), kind)
-                    });
-                IslandAccountDual { short, title, header_kind, h5, d7, claude_note }
+                IslandAccountDual { short, title, header_kind, h5, d7 }
             } else {
                 let h5 = make_bar(&acc.five_hour);
                 let d7 = make_bar(&acc.weekly);
                 let header_kind = h5.kind.max(d7.kind);
-                IslandAccountDual { short, title, header_kind, h5, d7, claude_note: None }
+                IslandAccountDual { short, title, header_kind, h5, d7 }
             }
         })
         .collect()

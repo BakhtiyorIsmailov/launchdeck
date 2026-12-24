@@ -2245,21 +2245,7 @@ impl Renderer {
                             BarKind::Ok => theme.text_ok,
                             BarKind::Share => theme.island_muted,
                         };
-                        if let Some((ref cnote, ckind)) = acc.claude_note {
-                            let left_w = (cw * 0.44).max(26.0);
-                            self.draw_text_on(&rt, &brush, &acc.title, &self.fmt_pill, RectF::new(cx, ag_y, left_w, 12.0), hfg, false);
-                            self.draw_text_on(
-                                &rt,
-                                &brush,
-                                cnote,
-                                &self.fmt_pill,
-                                RectF::new(cx + left_w, ag_y, cw - left_w, 12.0),
-                                fg_for(ckind),
-                                true,
-                            );
-                        } else {
-                            self.draw_text_on(&rt, &brush, &acc.title, &self.fmt_pill, RectF::new(cx, ag_y, cw, 12.0), hfg, false);
-                        }
+                        self.draw_text_on(&rt, &brush, &acc.title, &self.fmt_pill, RectF::new(cx, ag_y, cw, 12.0), hfg, false);
                         draw_win_row(cx, cw, ag_y + 13.0, "5H", 16.0, 36.0, 3.5, &acc.h5);
                         draw_win_row(cx, cw, ag_y + 26.5, "7D", 16.0, 36.0, 3.5, &acc.d7);
                     }
