@@ -2062,8 +2062,8 @@ impl Renderer {
                 }
                 if let Some((pct, charging)) = crate::win_shell::system_battery() {
                     let gap = wx_left_x - clock_end_x;
-                    if gap >= 48.0 {
-                        let bx = clock_end_x + (gap - 44.0) * 0.5;
+                    if gap >= 24.0 {
+                        let bx = clock_end_x + (gap - 15.0) * 0.5;
                         let bcol = if charging {
                             theme.status_ok
                         } else if pct <= 20 {
@@ -2077,15 +2077,6 @@ impl Renderer {
                         fill_rr(&rt, &brush, RectF::new(bx + 13.4, ty + 7.2, 1.6, 3.6), 0.7, bcol);
                         let fill_w = (9.4 * (pct as f32 / 100.0)).max(1.2);
                         fill_rr(&rt, &brush, RectF::new(bx + 1.8, ty + 6.6, fill_w, 4.8), 1.0, bcol);
-                        self.draw_text_on(
-                            &rt,
-                            &brush,
-                            &format!("{pct}%"),
-                            &self.fmt_pill,
-                            RectF::new(bx + 16.0, ty, 28.0, 18.0),
-                            if pct <= 20 && !charging { theme.text_crit } else { theme.island_muted },
-                            true,
-                        );
                     }
                 }
                 fill_rr(&rt, &brush, RectF::new(inner_x, ty + 21.0, inner_w, 1.0), 0.5, theme.divider);
