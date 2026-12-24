@@ -176,7 +176,21 @@ impl AccountUsage {
 
         if w5.is_quota {
             if let Some(left) = w5.pct_left {
-                let used = w5.pct_used.unwrap_or((100.0 - left).clamp(0.0, 100.0));
+                let mut bar_left = left;
+                let mut used = w5.pct_used.unwrap_or((100.0 - left).clamp(0.0, 100.0));
+                let mut text = format!("5H {} left", fmt_pct(left));
+                if ww.is_quota {
+                    if let Some(wleft) = ww.pct_left {
+                        let wused = ww.pct_used.unwrap_or((100.0 - wleft).clamp(0.0, 100.0));
+                        if wused > used {
+                            used = wused;
+                            bar_left = wleft;
+                        }
+                        text.push_str(&format!(" · 7D {}", fmt_pct(wleft)));
+                    }
+                } else if tok5 > 0.0 {
+                    text.push_str(&format!(" · {}", fmt_tokens(tok5)));
+                }
                 let kind = if used >= critical_pct {
                     BarKind::Critical
                 } else if used >= warning_pct {
@@ -184,17 +198,9 @@ impl AccountUsage {
                 } else {
                     BarKind::Ok
                 };
-                let mut text = format!("5H {} left", fmt_pct(left));
-                if ww.is_quota {
-                    if let Some(wleft) = ww.pct_left {
-                        text.push_str(&format!(" · 7D {}", fmt_pct(wleft)));
-                    }
-                } else if tok5 > 0.0 {
-                    text.push_str(&format!(" · {}", fmt_tokens(tok5)));
-                }
                 return UsageDisplay {
                     text,
-                    bar_frac: (left / 100.0).clamp(0.0, 1.0) as f32,
+                    bar_frac: (bar_left / 100.0).clamp(0.0, 1.0) as f32,
                     bar_kind: kind,
                 };
             }
@@ -455,12 +461,18 @@ pub fn fleet_banner_text(snap: &UsageSnapshot) -> String {
 /// Uses configured `short_label` when present; otherwise falls back to standard provider slots.
 pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String, f32, BarKind)>, BarKind) {
     fn pick_window(acc: &AccountUsage) -> Option<(&WindowUsage, &'static str)> {
-        if acc.five_hour.is_quota && acc.five_hour.pct_left.is_some() {
-            Some((&acc.five_hour, "5H"))
-        } else if acc.weekly.is_quota && acc.weekly.pct_left.is_some() {
-            Some((&acc.weekly, "7D"))
-        } else {
-            None
+        let h5 = (acc.five_hour.is_quota && acc.five_hour.pct_left.is_some()).then_some(&acc.five_hour);
+        let d7 = (acc.weekly.is_quota && acc.weekly.pct_left.is_some()).then_some(&acc.weekly);
+        match (h5, d7) {
+            (Some(a), Some(b)) => {
+                // Show the tighter binding window so an exhausted weekly quota is never hidden behind 5H %.
+                let a_used = a.pct_used.unwrap_or(100.0 - a.pct_left.unwrap_or(0.0));
+                let b_used = b.pct_used.unwrap_or(100.0 - b.pct_left.unwrap_or(0.0));
+                if b_used > a_used { Some((b, "7D")) } else { Some((a, "5H")) }
+            }
+            (Some(a), None) => Some((a, "5H")),
+            (None, Some(b)) => Some((b, "7D")),
+            (None, None) => None,
         }
     }
     let mut pills = Vec::new();

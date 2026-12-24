@@ -1,7 +1,7 @@
 //! Native usage and limit collector. Reads local tool logs and asks the official CLIs for limits.
 //! Never reads credentials, cookies or prompt text, and runs `agy` only when the user asks.
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -646,6 +646,184 @@ fn check_agy(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
     } else {
         Ok(found)
     }
+}
+
+fn find_codex_exe(acc: &MonitorAccount) -> Option<PathBuf> {
+    if !acc.cli.trim().is_empty() {
+        let p = expand(&acc.cli);
+        if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            return Some(p);
+        }
+    }
+    let rels = [
+        "node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+        "node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-arm64\\vendor\\aarch64-pc-windows-msvc\\bin\\codex.exe",
+        "node_modules\\@openai\\codex\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+        "node_modules\\@openai\\codex\\vendor\\aarch64-pc-windows-msvc\\bin\\codex.exe",
+    ];
+    let mut roots = vec![expand("%APPDATA%\\npm")];
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let exe = dir.join("codex.exe");
+            if exe.is_file() {
+                return Some(exe);
+            }
+            if dir.join("codex.cmd").is_file() || dir.join("codex.CMD").is_file() {
+                roots.push(dir);
+            }
+        }
+    }
+    for root in roots {
+        for rel in rels {
+            let cand = root.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn codex_home_for(acc: &MonitorAccount) -> Option<PathBuf> {
+    let p = expand(&acc.path);
+    if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("sessions")) {
+        p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf)
+    } else if p.is_dir() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn parse_codex_rate_limits(resp: &Json, account: &str, now: i64) -> Result<Vec<Reading>, String> {
+    if let Some(err) = resp.get("error") {
+        let msg = text(err, "message");
+        return Err(if msg.is_empty() {
+            "codex rpc error".into()
+        } else {
+            msg.chars().take(72).collect()
+        });
+    }
+    let Some(res) = resp.get("result") else {
+        return Err("missing rate limit result".into());
+    };
+    let Some(rl) = res
+        .get("rateLimits")
+        .or_else(|| path_of(res, &["rateLimitsByLimitId", "codex"]))
+    else {
+        return Err("no codex rate limits reported".into());
+    };
+    let mut found = Vec::new();
+    for (key, default_weekly) in [("primary", false), ("secondary", true)] {
+        let Some(b) = rl.get(key) else { continue };
+        let Some(used) = b
+            .get("usedPercent")
+            .or_else(|| b.get("used_percent"))
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        else {
+            continue;
+        };
+        let dur_mins = b
+            .get("windowDurationMins")
+            .or_else(|| b.get("window_minutes"))
+            .and_then(Json::as_f64)
+            .unwrap_or(if default_weekly { 10_080.0 } else { 300.0 });
+        let weekly = dur_mins > 720.0;
+        let reset = stamp(b.get("resetsAt").or_else(|| b.get("resets_at"))).unwrap_or(0);
+        found.push(Reading {
+            account: account.into(),
+            weekly,
+            pool: String::new(),
+            used,
+            reset,
+            captured: now,
+        });
+    }
+    if found.is_empty() {
+        Err("codex returned empty rate limits".into())
+    } else {
+        Ok(found)
+    }
+}
+
+/// Asks Codex's official local app-server for `account/rateLimits/read` (0 model tokens, no credentials read).
+fn check_codex(acc: &MonitorAccount) -> Result<Vec<Reading>, String> {
+    let Some(exe) = find_codex_exe(acc) else {
+        return Err("codex CLI executable not found".into());
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.args(["app-server", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(home) = codex_home_for(acc) {
+        cmd.env("CODEX_HOME", home);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("could not start codex: {e}"))?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("codex stdio unavailable".into());
+    };
+    let err_handle = drain(child.stderr.take());
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let result = (|| -> Result<Vec<Reading>, String> {
+        let init_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"launchdeck\",\"version\":\"1.2.0\"},\"capabilities\":null}}\n";
+        stdin.write_all(init_msg.as_bytes()).map_err(|e| format!("codex write failed: {e}"))?;
+        stdin.flush().map_err(|e| format!("codex flush failed: {e}"))?;
+
+        let wait_id = |target_id: f64| -> Result<Json, String> {
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("timed out".into());
+                }
+                let line = rx.recv_timeout(left).map_err(|_| "codex closed before replying".to_string())?;
+                if let Some(obj) = parse_json(&line) {
+                    if obj.get("id").and_then(Json::as_f64) == Some(target_id) {
+                        return Ok(obj);
+                    }
+                }
+            }
+        };
+
+        let init_resp = wait_id(1.0)?;
+        if let Some(err) = init_resp.get("error") {
+            let msg = text(err, "message");
+            return Err(if msg.is_empty() { "codex init error".into() } else { msg.chars().take(72).collect() });
+        }
+        let req = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":null}\n";
+        stdin.write_all(req.as_bytes()).map_err(|e| format!("codex write failed: {e}"))?;
+        stdin.flush().map_err(|e| format!("codex flush failed: {e}"))?;
+
+        let resp = wait_id(2.0)?;
+        parse_codex_rate_limits(&resp, &acc.label, now_secs())
+    })();
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _stderr = err_handle.join().unwrap_or_default();
+    result.map_err(|e| {
+        if e == "codex closed before replying" {
+            let clean = strip_ansi(&_stderr);
+            let snippet: String = clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(72).collect();
+            if snippet.is_empty() { e } else { format!("codex error: {snippet}") }
+        } else {
+            e
+        }
+    })
 }
 
 // --- Local logs ---
@@ -1302,7 +1480,10 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
             }
             "codex" => {
                 let found = read_codex_cached(&root, &acc.label, since, &mut tally, &mut file_cache, &mut seen_keys, &mut cache_dirty);
-                if !found.is_empty() {
+                let found_cap = found.iter().map(|r| r.captured).max().unwrap_or(0);
+                let existing_cap = readings.iter().filter(|r| r.account == acc.label).map(|r| r.captured).max().unwrap_or(0);
+                // Never let an older session JSONL overwrite a newer live `account/rateLimits/read` reading.
+                if !found.is_empty() && found_cap >= existing_cap {
                     readings.retain(|r| r.account != acc.label);
                     readings.extend(found);
                     readings_dirty = true;
@@ -1353,6 +1534,7 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
             };
             match a.kind.as_str() {
                 "claude" => age > if asked { 30 } else { 300 },
+                "codex" => age > if asked { 15 } else { 300 },
                 "antigravity" => asked && age > 15, // prevents rapid double-click spam
                 _ => false,
             }
@@ -1363,10 +1545,10 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
     let sessions = collect_today_sessions(&accounts, offset, now);
     for acc in due {
         publish(snapshot(cfg, &scanned, &readings, &sessions, &format!("Checking {}…", acc.label)));
-        let result = if acc.kind == "claude" {
-            check_claude(&acc.label, offset)
-        } else {
-            check_agy(acc)
+        let result = match acc.kind.as_str() {
+            "claude" => check_claude(&acc.label, offset),
+            "codex" => check_codex(acc),
+            _ => check_agy(acc),
         };
         match result {
             Ok(found) => {
