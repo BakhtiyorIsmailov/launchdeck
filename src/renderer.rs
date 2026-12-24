@@ -2146,7 +2146,7 @@ impl Renderer {
                 }
             }
 
-            // AI Limits section: minimal stacked hourly (above) and weekly (below) bars for every account
+            // AI Limits section: single compact row with short names (CL, CX, A1..A4) and stacked hourly/weekly bars
             if bands.show_limits && !pills.is_empty() {
                 let dual = state
                     .usage
@@ -2154,70 +2154,44 @@ impl Renderer {
                     .filter(|s| s.online)
                     .map(island_dual_pills)
                     .unwrap_or_default();
-                let top_dual: Vec<_> = dual.iter().filter(|p| p.short == "CL" || p.short == "CX").collect();
-                let ag_dual: Vec<_> = dual.iter().filter(|p| p.short != "CL" && p.short != "CX").collect();
-                let ly = bands.limits_y;
-
-                let fg_for = |kind: BarKind| match kind {
-                    BarKind::Critical => theme.text_crit,
-                    BarKind::Warning => theme.text_warn,
-                    BarKind::Ok => theme.island_text,
-                    BarKind::Share => theme.island_muted,
-                };
-                let draw_bar = |x: f32, w: f32, y: f32, bar_h: f32, bar: &crate::usage::IslandWindowBar| {
-                    fill_rr(&rt, &brush, RectF::new(x, y, w, bar_h), bar_h * 0.5, theme.track_bg);
-                    if bar.frac > 0.005 {
-                        fill_rr(
-                            &rt,
-                            &brush,
-                            RectF::new(x, y, (w * bar.frac).max(bar_h), bar_h),
-                            bar_h * 0.5,
-                            bar_color(&theme, bar.kind),
-                        );
-                    }
-                };
-
-                let r1_x = if bands.show_top_bar || bands.show_media { inner_x } else { gx + 18.0 };
-                let r1_w = (pill.right() - 14.0 - r1_x).max(100.0);
-                if !top_dual.is_empty() {
-                    let gap = 14.0;
-                    let cw = (r1_w - gap * (top_dual.len() as f32 - 1.0)) / (top_dual.len() as f32);
-                    for (i, acc) in top_dual.iter().enumerate() {
-                        let cx = r1_x + (i as f32) * (cw + gap);
-                        self.draw_text_on(
-                            &rt,
-                            &brush,
-                            &acc.title,
-                            &self.fmt_pill,
-                            RectF::new(cx, ly, cw, 12.0),
-                            fg_for(acc.header_kind),
-                            false,
-                        );
-                        draw_bar(cx, cw, ly + 15.0, 4.5, &acc.h5);
-                        draw_bar(cx, cw, ly + 23.5, 4.5, &acc.d7);
-                    }
-                }
-
-                if !top_dual.is_empty() && !ag_dual.is_empty() {
-                    fill_rr(&rt, &brush, RectF::new(inner_x, ly + 33.5, inner_w, 1.0), 0.5, theme.divider);
-                }
-
-                if !ag_dual.is_empty() {
-                    let ag_y = if top_dual.is_empty() { ly } else { ly + 38.5 };
-                    let gap = 10.0;
-                    let n = ag_dual.len() as f32;
-                    let cw = (inner_w - gap * (n - 1.0)) / n;
-                    for (i, acc) in ag_dual.iter().enumerate() {
-                        let cx = inner_x + (i as f32) * (cw + gap);
+                if !dual.is_empty() {
+                    let ly = bands.limits_y;
+                    let draw_bar = |x: f32, w: f32, y: f32, bar_h: f32, bar: &crate::usage::IslandWindowBar| {
+                        fill_rr(&rt, &brush, RectF::new(x, y, w, bar_h), bar_h * 0.5, theme.track_bg);
+                        if bar.frac > 0.005 {
+                            fill_rr(
+                                &rt,
+                                &brush,
+                                RectF::new(x, y, (w * bar.frac).max(bar_h), bar_h),
+                                bar_h * 0.5,
+                                bar_color(&theme, bar.kind),
+                            );
+                        }
+                    };
+                    let top_count = dual.iter().filter(|p| p.short == "CL" || p.short == "CX").count();
+                    let has_sep = top_count > 0 && top_count < dual.len();
+                    let sep_extra = if has_sep { 8.0 } else { 0.0 };
+                    let gap = 8.0;
+                    let n = dual.len() as f32;
+                    let cw = ((inner_w - gap * (n - 1.0) - sep_extra) / n).max(24.0);
+                    let mut x = inner_x;
+                    for (i, acc) in dual.iter().enumerate() {
+                        if has_sep && i == top_count {
+                            fill_rr(&rt, &brush, RectF::new(x - 0.5, ly + 2.0, 1.0, 23.0), 0.5, theme.divider);
+                            x += sep_extra;
+                        }
+                        let is_top = acc.short == "CL" || acc.short == "CX";
                         let hfg = match acc.header_kind {
                             BarKind::Critical => theme.text_crit,
                             BarKind::Warning => theme.text_warn,
+                            BarKind::Ok if is_top => theme.island_text,
                             BarKind::Ok => theme.text_ok,
                             BarKind::Share => theme.island_muted,
                         };
-                        self.draw_text_on(&rt, &brush, &acc.title, &self.fmt_pill, RectF::new(cx, ag_y, cw, 12.0), hfg, false);
-                        draw_bar(cx, cw, ag_y + 15.0, 4.5, &acc.h5);
-                        draw_bar(cx, cw, ag_y + 23.5, 4.5, &acc.d7);
+                        self.draw_text_on(&rt, &brush, &acc.short, &self.fmt_pill, RectF::new(x, ly, cw, 11.5), hfg, false);
+                        draw_bar(x, cw, ly + 13.5, 4.0, &acc.h5);
+                        draw_bar(x, cw, ly + 20.5, 4.0, &acc.d7);
+                        x += cw + gap;
                     }
                 }
             }

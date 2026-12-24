@@ -558,7 +558,6 @@ pub struct IslandWindowBar {
 #[derive(Clone, Debug)]
 pub struct IslandAccountDual {
     pub short: String,
-    pub title: String,
     pub header_kind: BarKind,
     pub h5: IslandWindowBar,
     pub d7: IslandWindowBar,
@@ -616,22 +615,17 @@ pub fn island_dual_pills(snap: &UsageSnapshot) -> Vec<IslandAccountDual> {
     entries
         .into_iter()
         .map(|(_rank, short, acc)| {
-            let title = match short.as_str() {
-                "CL" => "Claude".to_string(),
-                "CX" => "Codex".to_string(),
-                _ => short.clone(),
-            };
             if let Some([g5, g7, _c5, _c7]) = &acc.split_pools {
                 let h5 = make_bar(g5);
                 let d7 = make_bar(g7);
                 // Main header indicator strictly follows Gemini's own 5H/7D limits.
                 let header_kind = h5.kind.max(d7.kind);
-                IslandAccountDual { short, title, header_kind, h5, d7 }
+                IslandAccountDual { short, header_kind, h5, d7 }
             } else {
                 let h5 = make_bar(&acc.five_hour);
                 let d7 = make_bar(&acc.weekly);
                 let header_kind = h5.kind.max(d7.kind);
-                IslandAccountDual { short, title, header_kind, h5, d7 }
+                IslandAccountDual { short, header_kind, h5, d7 }
             }
         })
         .collect()
