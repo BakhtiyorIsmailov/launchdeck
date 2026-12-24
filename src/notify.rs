@@ -94,8 +94,8 @@ fn clean_title(raw: &str, fallback: &str) -> String {
     if flat.is_empty() {
         return fallback.to_string();
     }
-    let mut s: String = flat.chars().take(72).collect();
-    if flat.chars().count() > 72 {
+    let mut s: String = flat.chars().take(48).collect();
+    if flat.chars().count() > 48 {
         s.push('…');
     }
     s
@@ -322,8 +322,8 @@ fn scan_target(target: &mut WatchTarget, seed: bool, now: i64, out: &mut Vec<AiF
                 let was_run = running.insert(cid, is_run).unwrap_or(false);
                 if !seed && was_run && !is_run && steps > 2 {
                     out.push(AiFinishEvent {
-                        agent: target.label.clone(),
-                        title: clean_title(&raw_title, "Chat completed"),
+                        agent: crate::sessions::session_badge("antigravity", &target.label),
+                        title: clean_title(&raw_title, "Done"),
                     });
                 }
             }
@@ -343,17 +343,12 @@ fn scan_target(target: &mut WatchTarget, seed: bool, now: i64, out: &mut Vec<AiF
                 let prev_ts = prev.map(|x| x.1).unwrap_or_default();
                 let is_fresh = parse_iso(&done_ts).is_some_and(|at| (now - at).abs() <= FRESH_SECS);
                 if !seed && !done_ts.is_empty() && done_ts != prev_ts && is_fresh {
-                    let fallback = match *provider {
-                        "codex" => "Codex task completed",
-                        "deepai" => "DeepAI chat completed",
-                        _ => "Session completed",
-                    };
                     let title = title_opt
                         .as_deref()
-                        .map(|t| clean_title(t, fallback))
-                        .unwrap_or_else(|| fallback.to_string());
+                        .map(|t| clean_title(t, "Done"))
+                        .unwrap_or_else(|| "Done".to_string());
                     out.push(AiFinishEvent {
-                        agent: target.label.clone(),
+                        agent: crate::sessions::session_badge(provider, &target.label),
                         title,
                     });
                 }

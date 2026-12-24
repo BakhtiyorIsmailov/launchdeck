@@ -741,7 +741,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
             });
             if let Some(app_icon) = info {
                 for ev in events {
-                    show_tray_notification(hwnd, app_icon, &format!("{} finished", ev.agent), &ev.title);
+                    show_tray_notification(hwnd, app_icon, &format!("{} · Done", ev.agent), &ev.title);
                 }
                 spawn_usage_fetch(Check::Passive);
             }
