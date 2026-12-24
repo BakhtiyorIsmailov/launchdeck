@@ -23,8 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_PRESENTATION_MODE,
+    SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -36,6 +36,8 @@ pub const WM_TRAYICON: u32 = WM_USER + 10;
 pub const WM_USAGE_UPDATED: u32 = WM_USER + 11;
 pub const WM_WEATHER_UPDATED: u32 = WM_USER + 12;
 pub const WM_NEWS_UPDATED: u32 = WM_USER + 13;
+pub const WM_AI_FINISHED: u32 = WM_USER + 14;
+pub const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 pub const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 pub const WM_LBUTTONDBLCLK_MSG: u32 = 0x0203;
 pub const WM_DROPFILES_MSG: u32 = 0x0233;
@@ -416,6 +418,27 @@ pub fn remove_tray_icon(hwnd: HWND) {
     };
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+pub fn show_tray_notification(hwnd: HWND, icon: Option<HICON>, title: &str, body: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_INFO | NIF_ICON,
+        hIcon: icon.unwrap_or_default(),
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    let t16: Vec<u16> = OsStr::new(title).encode_wide().collect();
+    let tlen = t16.len().min(nid.szInfoTitle.len().saturating_sub(1));
+    nid.szInfoTitle[..tlen].copy_from_slice(&t16[..tlen]);
+    let b16: Vec<u16> = OsStr::new(body).encode_wide().collect();
+    let blen = b16.len().min(nid.szInfo.len().saturating_sub(1));
+    nid.szInfo[..blen].copy_from_slice(&b16[..blen]);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 

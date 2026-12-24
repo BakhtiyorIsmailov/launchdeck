@@ -173,6 +173,8 @@ pub struct GeneralConfig {
     pub show_island_limits: bool,
     /// Show today's active AI agent sessions on the Limits page and `sessions` search.
     pub show_today_sessions: bool,
+    /// Show a Windows notification when an AI chat/task finishes (Claude, Codex, Antigravity, DeepAI).
+    pub notify_on_finish: bool,
     /// Show the built-in one-click Settings page in the sidebar.
     pub show_settings_page: bool,
 }
@@ -281,6 +283,7 @@ impl Default for GeneralConfig {
             show_reminders: true,
             show_island_limits: true,
             show_today_sessions: true,
+            notify_on_finish: true,
             show_settings_page: true,
         }
     }

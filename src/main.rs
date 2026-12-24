@@ -10,6 +10,7 @@ mod json;
 mod launcher;
 mod media;
 mod news;
+mod notify;
 mod reminders;
 mod renderer;
 mod sessions;
@@ -362,6 +363,19 @@ fn main() {
         sync_reminder_timer();
         refresh_media_safe();
         position_edge_safe();
+        {
+            let (hwnd_raw, accounts, enabled) = RT.with(|c| {
+                let guard = c.borrow();
+                let rt = guard.as_ref().unwrap();
+                (
+                    rt.panel_hwnd.0 as isize,
+                    rt.state.config.monitor.accounts.clone(),
+                    rt.state.config.general.notify_on_finish,
+                )
+            });
+            crate::notify::set_notify_enabled(enabled);
+            crate::notify::start_ai_watcher(hwnd_raw, accounts);
+        }
         let start_hidden = std::env::args().any(|a| a == "--hidden" || a == "--minimized");
         if !start_hidden {
             show_panel_safe();

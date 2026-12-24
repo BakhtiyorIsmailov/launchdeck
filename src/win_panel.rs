@@ -18,9 +18,10 @@ use crate::win_menus::{show_tile_context_menu, show_tray_menu, show_usage_contex
 use crate::win_shell::{
     apply_dwm_chrome, get_dpi_scale, handle_display_change, handle_session_end,
     monitor_count, register_configured_hotkey, register_tray_icon, remove_tray_icon,
-    resolve_monitor_work_area, trim_working_set, HOTKEY_ID, SPI_SETWORKAREA_ID,
-    WM_CAPTURECHANGED_MSG, WM_CLIPBOARDUPDATE_MSG, WM_DROPFILES_MSG, WM_LBUTTONDBLCLK_MSG,
-    WM_MOUSELEAVE_MSG, WM_NEWS_UPDATED, WM_TRAYICON, WM_USAGE_UPDATED, WM_WEATHER_UPDATED,
+    resolve_monitor_work_area, show_tray_notification, trim_working_set, HOTKEY_ID,
+    NIN_BALLOONUSERCLICK, SPI_SETWORKAREA_ID, WM_AI_FINISHED, WM_CAPTURECHANGED_MSG,
+    WM_CLIPBOARDUPDATE_MSG, WM_DROPFILES_MSG, WM_LBUTTONDBLCLK_MSG, WM_MOUSELEAVE_MSG,
+    WM_NEWS_UPDATED, WM_TRAYICON, WM_USAGE_UPDATED, WM_WEATHER_UPDATED,
 };
 use crate::{
     spawn_news_fetch, spawn_usage_fetch, spawn_weather_fetch, PENDING_NEWS, PENDING_USAGE,
@@ -238,6 +239,7 @@ pub fn reload_config_safe(rescan: bool) {
         let prev_dims = rt.state.last_panel_dims;
         rt.renderer.icons.clear();
         rt.state.reload_from(cfg, err, rescan);
+        crate::notify::set_notify_enabled(rt.state.config.general.notify_on_finish);
         rt.state
             .clipboard
             .sync_listener(rt.panel_hwnd, rt.state.config.general.clipboard_history);
@@ -502,6 +504,10 @@ pub fn launch_item_safe(item: &ItemConfig) {
                     }
                     "show_reminders" => g.show_reminders = !g.show_reminders,
                     "show_today_sessions" => g.show_today_sessions = !g.show_today_sessions,
+                    "notify_on_finish" => {
+                        g.notify_on_finish = !g.notify_on_finish;
+                        crate::notify::set_notify_enabled(g.notify_on_finish);
+                    }
                     "island_style" => {
                         g.island_style = if g.island_style == "notch" {
                             "pill".to_string()
@@ -719,6 +725,28 @@ pub unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_AI_FINISHED => {
+            let events = crate::notify::PENDING_AI_NOTIFY
+                .lock()
+                .ok()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+            let info = RT.with(|c| {
+                let guard = c.borrow();
+                let rt = guard.as_ref()?;
+                if !rt.state.config.general.notify_on_finish {
+                    return None;
+                }
+                Some(rt.app_icon)
+            });
+            if let Some(app_icon) = info {
+                for ev in events {
+                    show_tray_notification(hwnd, app_icon, &format!("{} finished", ev.agent), &ev.title);
+                }
+                spawn_usage_fetch(Check::Passive);
+            }
+            LRESULT(0)
+        }
         WM_WEATHER_UPDATED => {
             let wdata = PENDING_WEATHER.lock().ok().and_then(|mut s| s.take());
             let redraw = RT.with(|c| {
@@ -793,6 +821,18 @@ pub unsafe extern "system" fn panel_wnd_proc(
             match ev {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK_MSG => toggle_panel_safe(),
                 WM_RBUTTONUP => show_tray_menu(hwnd),
+                NIN_BALLOONUSERCLICK => {
+                    RT.with(|c| {
+                        if let Some(rt) = c.borrow_mut().as_mut() {
+                            if let Some(idx) = rt.state.pages.iter().position(|p| p.id == "__sessions__") {
+                                rt.state.active_page = idx;
+                                rt.state.search_query.clear();
+                                rt.state.rebuild_displayed();
+                            }
+                        }
+                    });
+                    show_panel_safe();
+                }
                 _ => {}
             }
             LRESULT(0)

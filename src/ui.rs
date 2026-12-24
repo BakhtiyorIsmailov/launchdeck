@@ -572,6 +572,7 @@ impl AppState {
         push("Reminders", format!("Status: {} · Local notes & alerts", onoff(g.show_reminders)), "show_reminders", onoff(g.show_reminders), acc(g.show_reminders), "Island & Widgets");
         push("AI Limit LEDs", format!("Status: {} · Quotas in Island", onoff(g.show_island_limits)), "show_island_limits", onoff(g.show_island_limits), acc(g.show_island_limits), "Island & Widgets");
         push("Today's Sessions", format!("Status: {} · Sessions tab & search", onoff(g.show_today_sessions)), "show_today_sessions", onoff(g.show_today_sessions), acc(g.show_today_sessions), "Island & Widgets");
+        push("AI Done Alerts", format!("Status: {} · Notify when chats finish", onoff(g.notify_on_finish)), "notify_on_finish", onoff(g.notify_on_finish), acc(g.notify_on_finish), "Island & Widgets");
 
         // Appearance & Display
         let theme_label = THEME_NAMES
