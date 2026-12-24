@@ -262,7 +262,7 @@ pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
         let dual = state.usage.as_ref().map(crate::usage::island_dual_pills).unwrap_or_default();
         let has_top_row = dual.iter().any(|p| p.short == "CL" || p.short == "CX");
         let has_ag_row = dual.iter().any(|p| p.short != "CL" && p.short != "CX");
-        y += if has_top_row && has_ag_row { 90.0 } else { 44.0 };
+        y += if has_top_row && has_ag_row { 72.0 } else { 34.0 };
     }
     if show_news {
         if has_pills || show_top || show_media || show_reminder {

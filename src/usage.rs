@@ -551,7 +551,6 @@ pub fn island_pills(snap: &UsageSnapshot) -> (Vec<(String, &'static str, String,
 
 #[derive(Clone, Debug)]
 pub struct IslandWindowBar {
-    pub label: String,
     pub frac: f32,
     pub kind: BarKind,
 }
@@ -579,13 +578,11 @@ pub fn island_dual_pills(snap: &UsageSnapshot) -> Vec<IslandAccountDual> {
                 BarKind::Ok
             };
             IslandWindowBar {
-                label: fmt_pct(clamped),
                 frac: (clamped / 100.0) as f32,
                 kind,
             }
         } else {
             IslandWindowBar {
-                label: "—".to_string(),
                 frac: 0.0,
                 kind: BarKind::Share,
             }
