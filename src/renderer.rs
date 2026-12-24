@@ -1985,7 +1985,7 @@ impl Renderer {
             let inner_x = pill.x + 14.0;
             let inner_w = (pill.w - 28.0).max(120.0);
 
-            // Top row: Clock + Date (left) | Battery % (laptops) | City · Temp · Condition (right)
+            // Top row: Clock + Date (left) | City · Temp · Condition (right)
             if bands.show_top_bar {
                 let ty = bands.top_y;
                 let mut clock_end_x = gx + 18.0;
@@ -2008,7 +2008,6 @@ impl Renderer {
                     clock_end_x = gx + 18.0 + cw + 8.0;
                 }
                 let right_edge = pill.right() - 14.0;
-                let mut wx_left_x = right_edge;
                 if has_weather_cfg {
                     if let Some(w) = weather_ok {
                         let city_short: String = w.city.trim().chars().take(12).collect();
@@ -2031,7 +2030,6 @@ impl Renderer {
                             theme.island_text,
                             true,
                         );
-                        wx_left_x = icon_cx - 10.0;
                     } else {
                         let wx_w = 110.0;
                         let wx_x = right_edge - wx_w;
@@ -2057,26 +2055,6 @@ impl Renderer {
                             theme.island_muted,
                             false,
                         );
-                        wx_left_x = wx_x;
-                    }
-                }
-                if let Some((pct, charging)) = crate::win_shell::system_battery() {
-                    let gap = wx_left_x - clock_end_x;
-                    if gap >= 24.0 {
-                        let bx = clock_end_x + (gap - 15.0) * 0.5;
-                        let bcol = if charging {
-                            theme.status_ok
-                        } else if pct <= 20 {
-                            theme.status_crit
-                        } else if pct <= 35 {
-                            theme.status_warn
-                        } else {
-                            theme.island_muted
-                        };
-                        stroke_rr(&rt, &brush, RectF::new(bx, ty + 4.8, 13.0, 8.4), 1.8, bcol, 1.0);
-                        fill_rr(&rt, &brush, RectF::new(bx + 13.4, ty + 7.2, 1.6, 3.6), 0.7, bcol);
-                        let fill_w = (9.4 * (pct as f32 / 100.0)).max(1.2);
-                        fill_rr(&rt, &brush, RectF::new(bx + 1.8, ty + 6.6, fill_w, 4.8), 1.0, bcol);
                     }
                 }
                 fill_rr(&rt, &brush, RectF::new(inner_x, ty + 21.0, inner_w, 1.0), 0.5, theme.divider);
@@ -2146,7 +2124,7 @@ impl Renderer {
                 }
             }
 
-            // AI Limits section: single compact row with short names (CL, CX, A1..A4) and stacked hourly/weekly bars
+            // AI Limits section: CL and CX in the first row, A1..A4 in the second; stacked hourly/weekly bars
             if bands.show_limits && !pills.is_empty() {
                 let dual = state
                     .usage
@@ -2168,30 +2146,31 @@ impl Renderer {
                             );
                         }
                     };
-                    let top_count = dual.iter().filter(|p| p.short == "CL" || p.short == "CX").count();
-                    let has_sep = top_count > 0 && top_count < dual.len();
-                    let sep_extra = if has_sep { 8.0 } else { 0.0 };
+                    let is_top = |short: &str| short == "CL" || short == "CX";
                     let gap = 8.0;
-                    let n = dual.len() as f32;
-                    let cw = ((inner_w - gap * (n - 1.0) - sep_extra) / n).max(24.0);
-                    let mut x = inner_x;
-                    for (i, acc) in dual.iter().enumerate() {
-                        if has_sep && i == top_count {
-                            fill_rr(&rt, &brush, RectF::new(x - 0.5, ly + 2.0, 1.0, 23.0), 0.5, theme.divider);
-                            x += sep_extra;
+                    let mut ry = ly;
+                    for top_row in [true, false] {
+                        let row: Vec<_> = dual.iter().filter(|p| is_top(&p.short) == top_row).collect();
+                        if row.is_empty() {
+                            continue;
                         }
-                        let is_top = acc.short == "CL" || acc.short == "CX";
-                        let hfg = match acc.header_kind {
-                            BarKind::Critical => theme.text_crit,
-                            BarKind::Warning => theme.text_warn,
-                            BarKind::Ok if is_top => theme.island_text,
-                            BarKind::Ok => theme.text_ok,
-                            BarKind::Share => theme.island_muted,
-                        };
-                        self.draw_text_on(&rt, &brush, &acc.short, &self.fmt_pill, RectF::new(x, ly, cw, 11.5), hfg, false);
-                        draw_bar(x, cw, ly + 13.5, 4.0, &acc.h5);
-                        draw_bar(x, cw, ly + 20.5, 4.0, &acc.d7);
-                        x += cw + gap;
+                        let n = row.len() as f32;
+                        let cw = ((inner_w - gap * (n - 1.0)) / n).max(24.0);
+                        let mut x = inner_x;
+                        for acc in row {
+                            let hfg = match acc.header_kind {
+                                BarKind::Critical => theme.text_crit,
+                                BarKind::Warning => theme.text_warn,
+                                BarKind::Ok if top_row => theme.island_text,
+                                BarKind::Ok => theme.text_ok,
+                                BarKind::Share => theme.island_muted,
+                            };
+                            self.draw_text_on(&rt, &brush, &acc.short, &self.fmt_pill, RectF::new(x, ry, cw, 11.5), hfg, false);
+                            draw_bar(x, cw, ry + 13.5, 4.0, &acc.h5);
+                            draw_bar(x, cw, ry + 20.5, 4.0, &acc.d7);
+                            x += cw + gap;
+                        }
+                        ry += crate::ui::ISLAND_LIMIT_ROW_H;
                     }
                 }
             }

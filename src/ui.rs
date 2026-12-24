@@ -205,6 +205,9 @@ pub struct IslandBands {
     pub expanded_h: f32,
 }
 
+/// Height of one row of limit bars in the open Island.
+pub const ISLAND_LIMIT_ROW_H: f32 = 30.0;
+
 pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
     let g = &state.config.general;
     let has_pills = g.show_island_limits
@@ -259,7 +262,11 @@ pub fn compute_island_bands(state: &AppState, max_lw: f32) -> IslandBands {
     if has_pills {
         b.show_limits = true;
         b.limits_y = y;
-        y += 30.0;
+        // CL and CX stand in the first row, the Antigravity accounts in the second.
+        let dual = state.usage.as_ref().map(crate::usage::island_dual_pills).unwrap_or_default();
+        let top = dual.iter().filter(|p| p.short == "CL" || p.short == "CX").count();
+        let rows = if top > 0 && top < dual.len() { 2.0 } else { 1.0 };
+        y += ISLAND_LIMIT_ROW_H * rows;
     }
     if show_news {
         if has_pills || show_top || show_media || show_reminder {
