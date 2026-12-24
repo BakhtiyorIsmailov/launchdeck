@@ -666,6 +666,11 @@ impl Renderer {
                 self.draw_line(cx + 1.0, cy, cx - 4.5, cy + 5.0, c, 1.6);
                 self.draw_line(cx - 4.5, cy + 5.0, cx + 4.5, cy + 5.0, c, 1.6);
             }
+            "check" => {
+                self.stroke_round(RectF::new(cx - 5.2, cy - 5.2, 10.4, 10.4), 2.6, c, 1.4);
+                self.draw_line(cx - 2.6, cy + 0.1, cx - 0.6, cy + 2.2, c, 1.45);
+                self.draw_line(cx - 0.6, cy + 2.2, cx + 2.8, cy - 2.0, c, 1.45);
+            }
             "chat" => {
                 self.stroke_round(RectF::new(cx - 5.6, cy - 4.6, 11.2, 8.2), 2.4, c, 1.4);
                 self.draw_line(cx - 2.6, cy + 3.6, cx - 4.2, cy + 5.8, c, 1.4);
@@ -1932,7 +1937,8 @@ impl Renderer {
         let rim = if open {
             with_alpha(rgb(124, 92, 255), 0.78)
         } else if toast_view {
-            with_alpha(theme.status_ok, 0.72)
+            let is_rem = state.island_toast.as_ref().is_some_and(|(b, _)| b == "REM");
+            with_alpha(if is_rem { theme.status_warn } else { theme.status_ok }, 0.72)
         } else if state.timer.is_active() {
             with_alpha(theme.status_warn, 0.72)
         } else if (hovered || morph > 0.5) && worst >= BarKind::Warning {
@@ -1970,11 +1976,14 @@ impl Renderer {
 
         if toast_view {
             if let Some((ref badge, ref title)) = state.island_toast {
+                let is_rem = badge == "REM";
+                let accent = if is_rem { theme.status_warn } else { theme.status_ok };
+                let accent_txt = if is_rem { theme.text_warn } else { theme.text_ok };
                 let mid_y = pill.y + pill.h * 0.5;
                 let cx = pill.x + 19.0;
-                // Emerald check badge (crisp vector lines, zero emoji fallback).
-                fill_rr(&rt, &brush, RectF::new(cx - 8.5, mid_y - 8.5, 17.0, 17.0), 8.5, with_alpha(theme.status_ok, 0.22));
-                fill_rr(&rt, &brush, RectF::new(cx - 6.0, mid_y - 6.0, 12.0, 12.0), 6.0, theme.status_ok);
+                // Crisp vector check badge (amber for reminders, emerald for AI completions).
+                fill_rr(&rt, &brush, RectF::new(cx - 8.5, mid_y - 8.5, 17.0, 17.0), 8.5, with_alpha(accent, 0.22));
+                fill_rr(&rt, &brush, RectF::new(cx - 6.0, mid_y - 6.0, 12.0, 12.0), 6.0, accent);
                 unsafe {
                     brush.SetColor(&rgb(12, 18, 14));
                     rt.DrawLine(
@@ -1993,10 +2002,11 @@ impl Renderer {
                     );
                 }
                 let bx = cx + 14.0;
-                let badge_rect = RectF::new(bx, mid_y - 8.5, 26.0, 17.0);
+                let bw = if is_rem { 34.0 } else { 26.0 };
+                let badge_rect = RectF::new(bx, mid_y - 8.5, bw, 17.0);
                 fill_rr(&rt, &brush, badge_rect, 5.0, with_alpha(theme.island_text, 0.12));
-                self.draw_text_on(&rt, &brush, badge, &self.fmt_pill, badge_rect, theme.text_ok, false);
-                let tx = bx + 33.0;
+                self.draw_text_on(&rt, &brush, badge, &self.fmt_pill, badge_rect, accent_txt, false);
+                let tx = bx + bw + 7.0;
                 let tw = (pill.right() - 14.0 - tx).max(40.0);
                 self.draw_text_on(
                     &rt,

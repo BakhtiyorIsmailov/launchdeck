@@ -1,4 +1,5 @@
-//! Local, persistent, zero-network reminders (`reminders.tsv`). Zero polling; one-shot timer only when a timed reminder exists.
+//! Local, persistent, zero-network reminders, to-do tasks, and notes (`reminders.tsv`).
+//! Zero polling; one-shot timer only when an undone timed reminder exists.
 use crate::commands::parse_duration_secs;
 use crate::config::atomic_write;
 use crate::weather::local_hm;
@@ -6,14 +7,43 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const REMINDERS_FILE: &str = "reminders.tsv";
-const MAX_REMINDERS: usize = 32;
+const MAX_REMINDERS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EntryKind {
+    #[default]
+    Reminder,
+    Todo,
+    Note,
+}
+
+impl EntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntryKind::Reminder => "rem",
+            EntryKind::Todo => "todo",
+            EntryKind::Note => "note",
+        }
+    }
+
+    pub fn from_tag(s: &str, due_at: i64) -> Self {
+        match s.trim() {
+            "rem" => EntryKind::Reminder,
+            "todo" => EntryKind::Todo,
+            "note" => EntryKind::Note,
+            _ if due_at > 0 => EntryKind::Reminder,
+            _ => EntryKind::Todo,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ReminderItem {
     pub id: u64,
-    /// Epoch seconds when due, or `0` for an untimed note/reminder.
+    /// Epoch seconds when due (reminders only), or `0` for untimed items.
     pub due_at: i64,
     pub done: bool,
+    pub kind: EntryKind,
     pub text: String,
 }
 
@@ -36,14 +66,24 @@ impl RemindersState {
         let mut max_id = 0u64;
         if let Ok(body) = std::fs::read_to_string(dir.join(REMINDERS_FILE)) {
             for line in body.lines() {
-                let f: Vec<&str> = line.splitn(4, '\t').collect();
-                if f.len() < 4 {
-                    continue;
-                }
-                let Ok(id) = f[0].parse::<u64>() else { continue };
-                let due_at = f[1].parse::<i64>().unwrap_or(0);
-                let done = f[2] == "1";
-                let text = f[3].trim().to_string();
+                let f5: Vec<&str> = line.splitn(5, '\t').collect();
+                let (id_s, due_s, done_s, kind_s, text_raw) = if f5.len() == 5
+                    && matches!(f5[3], "rem" | "todo" | "note")
+                {
+                    (f5[0], f5[1], f5[2], f5[3], f5[4])
+                } else {
+                    // Backward-compatible 4-column rows: `id\tdue_at\tdone\ttext`.
+                    let f4: Vec<&str> = line.splitn(4, '\t').collect();
+                    if f4.len() < 4 {
+                        continue;
+                    }
+                    (f4[0], f4[1], f4[2], "", f4[3])
+                };
+                let Ok(id) = id_s.parse::<u64>() else { continue };
+                let due_at = due_s.parse::<i64>().unwrap_or(0);
+                let done = done_s == "1";
+                let kind = EntryKind::from_tag(kind_s, due_at);
+                let text = text_raw.trim().to_string();
                 if text.is_empty() {
                     continue;
                 }
@@ -52,6 +92,7 @@ impl RemindersState {
                     id,
                     due_at,
                     done,
+                    kind,
                     text,
                 });
                 if items.len() >= MAX_REMINDERS {
@@ -59,10 +100,12 @@ impl RemindersState {
                 }
             }
         }
-        Self {
+        let mut state = Self {
             items,
             next_id: max_id + 1,
-        }
+        };
+        state.sort();
+        state
     }
 
     pub fn save(&self, dir: &Path) {
@@ -71,10 +114,11 @@ impl RemindersState {
             .iter()
             .map(|r| {
                 format!(
-                    "{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\n",
                     r.id,
                     r.due_at,
                     if r.done { "1" } else { "0" },
+                    r.kind.as_str(),
                     r.text.replace(['\t', '\n', '\r'], " ")
                 )
             })
@@ -82,18 +126,22 @@ impl RemindersState {
         let _ = atomic_write(&dir.join(REMINDERS_FILE), body.as_bytes());
     }
 
-    /// Parses optional leading time (`14:30` or `15m`/`2h`/`90s`) and adds a reminder.
-    pub fn add_from_input(&mut self, input: &str, offset_secs: i64) -> Option<ReminderItem> {
+    /// Adds an item of the given kind. Only `Reminder` parses a leading `15m`/`14:30` time token.
+    pub fn add_typed(&mut self, kind: EntryKind, input: &str, offset_secs: i64) -> Option<ReminderItem> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return None;
         }
         let now = now_secs();
-        let (due_at, text) = if let Some((tok, rest)) = trimmed.split_once(' ') {
-            if let Some(secs) = parse_duration_secs(tok) {
-                (now + secs as i64, rest.trim().to_string())
-            } else if let Some(ts) = parse_hhmm_next(tok, now, offset_secs) {
-                (ts, rest.trim().to_string())
+        let (due_at, text) = if kind == EntryKind::Reminder {
+            if let Some((tok, rest)) = trimmed.split_once(' ') {
+                if let Some(secs) = parse_duration_secs(tok) {
+                    (now + secs as i64, rest.trim().to_string())
+                } else if let Some(ts) = parse_hhmm_next(tok, now, offset_secs) {
+                    (ts, rest.trim().to_string())
+                } else {
+                    (0, trimmed.to_string())
+                }
             } else {
                 (0, trimmed.to_string())
             }
@@ -107,6 +155,7 @@ impl RemindersState {
             id: self.next_id,
             due_at,
             done: false,
+            kind,
             text,
         };
         self.next_id += 1;
@@ -122,6 +171,10 @@ impl RemindersState {
         Some(item)
     }
 
+    pub fn add_from_input(&mut self, input: &str, offset_secs: i64) -> Option<ReminderItem> {
+        self.add_typed(EntryKind::Reminder, input, offset_secs)
+    }
+
     pub fn toggle_done(&mut self, id: u64) -> bool {
         if let Some(r) = self.items.iter_mut().find(|r| r.id == id) {
             r.done = !r.done;
@@ -131,19 +184,36 @@ impl RemindersState {
         false
     }
 
-    pub fn clear_done(&mut self) -> bool {
+    pub fn delete(&mut self, id: u64) -> bool {
         let before = self.items.len();
-        self.items.retain(|r| !r.done);
+        self.items.retain(|r| r.id != id);
         self.items.len() != before
     }
 
-    pub fn active_count(&self) -> usize {
-        self.items.iter().filter(|r| !r.done).count()
+    pub fn clear_done(&mut self) -> bool {
+        self.clear_done_kind(None)
     }
 
-    /// Nearest undone reminder (due ones first, then soonest timed, then untimed).
+    pub fn clear_done_kind(&mut self, kind: Option<EntryKind>) -> bool {
+        let before = self.items.len();
+        self.items
+            .retain(|r| !r.done || kind.is_some_and(|k| r.kind != k));
+        self.items.len() != before
+    }
+
+    pub fn get_text(&self, id: u64) -> Option<String> {
+        self.items.iter().find(|r| r.id == id).map(|r| r.text.clone())
+    }
+
+    pub fn has_done(&self) -> bool {
+        self.items.iter().any(|r| r.done)
+    }
+
+    /// Nearest undone reminder or to-do (plain notes stay on the Tasks tab only).
     pub fn top_active(&self) -> Option<&ReminderItem> {
-        self.items.iter().find(|r| !r.done)
+        self.items
+            .iter()
+            .find(|r| !r.done && r.kind != EntryKind::Note)
     }
 
     /// Milliseconds until the nearest upcoming (future) undone timed reminder, if any.
@@ -152,7 +222,7 @@ impl RemindersState {
         let next = self
             .items
             .iter()
-            .filter(|r| !r.done && r.due_at > now)
+            .filter(|r| !r.done && r.kind == EntryKind::Reminder && r.due_at > now)
             .map(|r| r.due_at)
             .min()?;
         let delta_s = (next - now).max(1);
@@ -160,19 +230,23 @@ impl RemindersState {
         Some((delta_s.min(43_200) as u32) * 1000)
     }
 
-    pub fn has_due_now(&self) -> bool {
+    pub fn due_now_items(&self) -> Vec<ReminderItem> {
         let now = now_secs();
-        self.items.iter().any(|r| !r.done && r.due_at > 0 && r.due_at <= now)
+        self.items
+            .iter()
+            .filter(|r| !r.done && r.kind == EntryKind::Reminder && r.due_at > 0 && r.due_at <= now)
+            .cloned()
+            .collect()
     }
 
     fn sort(&mut self) {
         self.items.sort_by_key(|r| {
-            let group = if r.done {
-                2
-            } else if r.due_at > 0 {
-                0
-            } else {
-                1
+            let group = match (r.done, r.kind) {
+                (false, EntryKind::Reminder) if r.due_at > 0 => 0,
+                (false, EntryKind::Reminder) => 1,
+                (false, EntryKind::Todo) => 2,
+                (false, EntryKind::Note) => 3,
+                (true, _) => 4,
             };
             (group, if r.due_at > 0 { r.due_at } else { i64::MAX }, r.id)
         });

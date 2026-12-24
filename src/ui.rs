@@ -4,7 +4,7 @@ use crate::commands::{eval_math, format_math, list_processes, parse_duration_sec
 use crate::config::{item_exists, Config, EdgePosition, ItemConfig, ItemKind};
 use crate::media::MediaInfo;
 use crate::news::NewsData;
-use crate::reminders::{format_reminder_line, RemindersState};
+use crate::reminders::{format_reminder_line, EntryKind, RemindersState};
 use crate::shelf::ShelfState;
 use crate::theme::THEME_NAMES;
 use crate::timer::FocusTimer;
@@ -301,6 +301,20 @@ fn action_item(name: String, subtitle: String, target: String, badge: &str, acce
     }
 }
 
+fn task_card(
+    name: String,
+    subtitle: String,
+    target: String,
+    badge: &str,
+    accent: &str,
+    pinned: bool,
+    section: &str,
+) -> ItemConfig {
+    let mut it = action_item(name, subtitle, target, badge, accent, pinned);
+    it.section = section.to_string();
+    it
+}
+
 impl AppState {
     pub fn new(config_path: PathBuf, config: Config, status_error: Option<String>) -> Self {
         let all_apps = if config.general.scan_start_menu {
@@ -414,6 +428,7 @@ impl AppState {
             }
         }
 
+        let has_projects = self.config.pages.iter().any(|p| p.id == "projects");
         pages.push(VirtualPage {
             id: "__pinned__".to_string(),
             title: "Pinned".to_string(),
@@ -422,6 +437,9 @@ impl AppState {
             accent: "#F59E0B".to_string(),
             items: pinned_items,
         });
+        if self.config.general.show_reminders && !has_projects {
+            pages.push(self.build_tasks_page());
+        }
 
         for p in &self.config.pages {
             let items: Vec<ItemConfig> = p
@@ -441,6 +459,9 @@ impl AppState {
                 accent: p.accent.clone(),
                 items,
             });
+            if p.id == "projects" && self.config.general.show_reminders {
+                pages.push(self.build_tasks_page());
+            }
             if p.id == "tokengauge" && self.config.general.show_today_sessions {
                 pages.push(VirtualPage {
                     id: "__sessions__".to_string(),
@@ -541,6 +562,106 @@ impl AppState {
         }
 
         self.pages = pages;
+    }
+
+    fn build_tasks_page(&self) -> VirtualPage {
+        let offset_secs = (self.config.monitor.utc_offset_hours * 3600.0) as i64;
+        let use_24h = self.config.general.clock_24h;
+        let mut items = Vec::new();
+
+        for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Reminder) {
+            let (line, due) = format_reminder_line(r, use_24h, offset_secs);
+            let sub = if r.done {
+                "Click to restore".to_string()
+            } else if due {
+                "Due now · Click to complete".to_string()
+            } else if r.due_at > 0 {
+                "Scheduled · Click to complete".to_string()
+            } else {
+                "Click to complete".to_string()
+            };
+            items.push(task_card(
+                line,
+                sub,
+                format!("action:rem:toggle:{}", r.id),
+                if r.done { "OK" } else { "RM" },
+                if r.done { "#22C55E" } else { "#F59E0B" },
+                !r.done && due,
+                "Reminders",
+            ));
+        }
+
+        for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Todo) {
+            items.push(task_card(
+                if r.done { format!("Done · {}", r.text) } else { r.text.clone() },
+                if r.done { "Click to restore".into() } else { "To-do · Click to complete".into() },
+                format!("action:rem:toggle:{}", r.id),
+                if r.done { "OK" } else { "TD" },
+                if r.done { "#22C55E" } else { "#38BDF8" },
+                false,
+                "To-Do",
+            ));
+        }
+
+        for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Note) {
+            items.push(task_card(
+                r.text.clone(),
+                format!("Note #{} · Click to copy · del {}", r.id, r.id),
+                format!("action:rem:copy:{}", r.id),
+                "NT",
+                "#A78BFA",
+                false,
+                "Notes",
+            ));
+        }
+
+        items.push(task_card(
+            "Add To-Do".to_string(),
+            "Type: todo <task>".to_string(),
+            "action:rem:prompt:todo ".to_string(),
+            "+T",
+            "#38BDF8",
+            false,
+            "Quick Add & Manage",
+        ));
+        items.push(task_card(
+            "Add Note".to_string(),
+            "Type: note <text>".to_string(),
+            "action:rem:prompt:note ".to_string(),
+            "+N",
+            "#A78BFA",
+            false,
+            "Quick Add & Manage",
+        ));
+        items.push(task_card(
+            "Add Reminder".to_string(),
+            "Type: rem 15m <text> or rem 14:30 <text>".to_string(),
+            "action:rem:prompt:rem ".to_string(),
+            "+R",
+            "#F59E0B",
+            false,
+            "Quick Add & Manage",
+        ));
+        if self.reminders.has_done() {
+            items.push(task_card(
+                "Clear completed".to_string(),
+                "Remove all checked reminders & to-dos".to_string(),
+                "action:rem:clear".to_string(),
+                "CL",
+                "#94A3B8",
+                false,
+                "Quick Add & Manage",
+            ));
+        }
+
+        VirtualPage {
+            id: "__tasks__".to_string(),
+            title: "Tasks".to_string(),
+            subtitle: "To-do tasks, notes & reminders · Search: todo / note / rem".to_string(),
+            icon: "check".to_string(),
+            accent: "#22C55E".to_string(),
+            items,
+        }
     }
 
     fn build_settings_items(&self) -> Vec<ItemConfig> {
@@ -739,6 +860,108 @@ impl AppState {
                     false,
                 ));
             }
+        } else if q == "todo" || q == "task" || q == "tasks" || q.starts_with("todo ") || q.starts_with("task ") {
+            let arg = raw_q.split_once(' ').map(|(_, r)| r.trim()).unwrap_or("");
+            if arg.eq_ignore_ascii_case("clear") {
+                items.push(action_item(
+                    "Clear completed to-dos".to_string(),
+                    "Removes checked to-do tasks".to_string(),
+                    "action:rem:clear:todo".to_string(),
+                    "TD",
+                    "#38BDF8",
+                    false,
+                ));
+            } else if !arg.is_empty() {
+                items.push(action_item(
+                    format!("Add To-Do: {arg}"),
+                    "Saved locally in reminders.tsv · Enter".to_string(),
+                    format!("action:rem:add-todo:{arg}"),
+                    "TD",
+                    "#38BDF8",
+                    false,
+                ));
+            } else {
+                let mut has_done = false;
+                for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Todo || q == "tasks") {
+                    if r.done {
+                        has_done = true;
+                    }
+                    let (title, target, badge, accent, sub) = match r.kind {
+                        EntryKind::Note => (
+                            r.text.clone(),
+                            format!("action:rem:copy:{}", r.id),
+                            "NT",
+                            "#A78BFA",
+                            format!("Note #{} · Click to copy · del {}", r.id, r.id),
+                        ),
+                        EntryKind::Reminder => {
+                            let offset_secs = (self.config.monitor.utc_offset_hours * 3600.0) as i64;
+                            let (line, due) = format_reminder_line(r, self.config.general.clock_24h, offset_secs);
+                            (
+                                line,
+                                format!("action:rem:toggle:{}", r.id),
+                                if r.done { "OK" } else { "RM" },
+                                if r.done { "#22C55E" } else { "#F59E0B" },
+                                if r.done { "Click to restore".into() } else if due { "Due now · Click to complete".into() } else { "Click to complete".into() },
+                            )
+                        }
+                        EntryKind::Todo => (
+                            if r.done { format!("Done · {}", r.text) } else { r.text.clone() },
+                            format!("action:rem:toggle:{}", r.id),
+                            if r.done { "OK" } else { "TD" },
+                            if r.done { "#22C55E" } else { "#38BDF8" },
+                            if r.done { "Click to restore".into() } else { "Click to complete".into() },
+                        ),
+                    };
+                    items.push(action_item(title, sub, target, badge, accent, false));
+                }
+                if has_done {
+                    items.push(action_item(
+                        "Clear completed".to_string(),
+                        "Removes checked items".to_string(),
+                        if q == "tasks" { "action:rem:clear".to_string() } else { "action:rem:clear:todo".to_string() },
+                        "CL",
+                        "#94A3B8",
+                        false,
+                    ));
+                }
+            }
+        } else if q == "note" || q == "notes" || q.starts_with("note ") {
+            let arg = raw_q.split_once(' ').map(|(_, r)| r.trim()).unwrap_or("");
+            if !arg.is_empty() && !arg.eq_ignore_ascii_case("list") {
+                items.push(action_item(
+                    format!("Add Note: {arg}"),
+                    "Saved locally · Click later to copy · Enter".to_string(),
+                    format!("action:rem:add-note:{arg}"),
+                    "NT",
+                    "#A78BFA",
+                    false,
+                ));
+            } else {
+                for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Note) {
+                    items.push(action_item(
+                        r.text.clone(),
+                        format!("Note #{} · Click to copy · del {}", r.id, r.id),
+                        format!("action:rem:copy:{}", r.id),
+                        "NT",
+                        "#A78BFA",
+                        false,
+                    ));
+                }
+            }
+        } else if let Some(id_s) = q.strip_prefix("del ").map(str::trim) {
+            if let Ok(id) = id_s.parse::<u64>() {
+                if let Some(txt) = self.reminders.get_text(id) {
+                    items.push(action_item(
+                        format!("Delete #{id}: {txt}"),
+                        "Removes this task, note, or reminder".to_string(),
+                        format!("action:rem:del:{id}"),
+                        "DL",
+                        "#EF4444",
+                        false,
+                    ));
+                }
+            }
         } else if q == "rem" || q == "reminders" || q.starts_with("rem ") || q.starts_with("remind ") {
             let arg = raw_q
                 .split_once(' ')
@@ -748,7 +971,7 @@ impl AppState {
                 items.push(action_item(
                     "Clear completed reminders".to_string(),
                     "Removes checked reminders".to_string(),
-                    "action:rem:clear".to_string(),
+                    "action:rem:clear:rem".to_string(),
                     "RM",
                     "#F59E0B",
                     false,
@@ -765,7 +988,7 @@ impl AppState {
             } else {
                 let offset_secs = (self.config.monitor.utc_offset_hours * 3600.0) as i64;
                 let mut has_done = false;
-                for r in &self.reminders.items {
+                for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Reminder) {
                     if r.done {
                         has_done = true;
                     }
@@ -789,7 +1012,7 @@ impl AppState {
                     items.push(action_item(
                         "Clear completed reminders".to_string(),
                         "Removes checked reminders".to_string(),
-                        "action:rem:clear".to_string(),
+                        "action:rem:clear:rem".to_string(),
                         "RM",
                         "#94A3B8",
                         false,

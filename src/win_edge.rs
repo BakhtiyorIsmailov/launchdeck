@@ -652,6 +652,14 @@ pub unsafe extern "system" fn edge_wnd_proc(
                 TIMER_REMINDER => {
                     let _ = KillTimer(hwnd, TIMER_REMINDER);
                     let _ = MessageBeep(0x40);
+                    let due_opt = RT.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .and_then(|rt| rt.state.reminders.due_now_items().into_iter().last())
+                    });
+                    if let Some(rem) = due_opt {
+                        let _ = show_island_toast_safe("REM".to_string(), rem.text);
+                    }
                     sync_reminder_timer();
                     position_edge_safe();
                 }
@@ -983,10 +991,10 @@ pub unsafe extern "system" fn edge_wnd_proc(
                 let mut guard = c.borrow_mut();
                 let rt = guard.as_mut()?;
                 if rt.state.config.general.edge_button == EdgePosition::Island {
-                    let was_toast = rt.state.island_toast.take().is_some();
-                    if was_toast {
+                    if let Some((badge, _)) = rt.state.island_toast.take() {
                         let _ = KillTimer(hwnd, TIMER_TOAST);
-                        if let Some(idx) = rt.state.pages.iter().position(|p| p.id == "__sessions__") {
+                        let target_page = if badge == "REM" { "__tasks__" } else { "__sessions__" };
+                        if let Some(idx) = rt.state.pages.iter().position(|p| p.id == target_page) {
                             rt.state.active_page = idx;
                             rt.state.search_query.clear();
                             rt.state.rebuild_displayed();

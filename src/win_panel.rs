@@ -358,6 +358,31 @@ pub fn launch_item_safe(item: &ItemConfig) {
             return;
         }
         if let Some(op) = rest.strip_prefix("rem:") {
+            if let Some(prefix) = op.strip_prefix("prompt:") {
+                RT.with(|c| {
+                    if let Some(rt) = c.borrow_mut().as_mut() {
+                        rt.state.search_query = prefix.to_string();
+                        rt.state.rebuild_displayed();
+                    }
+                });
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return;
+            }
+            if let Some(id_s) = op.strip_prefix("copy:") {
+                let text_opt = RT.with(|c| {
+                    let id = id_s.parse::<u64>().ok()?;
+                    c.borrow().as_ref()?.state.reminders.get_text(id)
+                });
+                if let Some(txt) = text_opt {
+                    match copy_text_to_clipboard(hwnd, &txt) {
+                        Ok(()) => hide_panel_safe(),
+                        Err(e) => set_err(hwnd, e),
+                    }
+                }
+                return;
+            }
             RT.with(|c| {
                 if let Some(rt) = c.borrow_mut().as_mut() {
                     let offset_secs = (rt.state.config.monitor.utc_offset_hours * 3600.0) as i64;
@@ -367,12 +392,45 @@ pub fn launch_item_safe(item: &ItemConfig) {
                             rt.state.search_query = "rem".to_string();
                         }
                         added
+                    } else if let Some(text) = op.strip_prefix("add-todo:") {
+                        let added = rt
+                            .state
+                            .reminders
+                            .add_typed(crate::reminders::EntryKind::Todo, text, offset_secs)
+                            .is_some();
+                        if added {
+                            rt.state.search_query = "todo".to_string();
+                        }
+                        added
+                    } else if let Some(text) = op.strip_prefix("add-note:") {
+                        let added = rt
+                            .state
+                            .reminders
+                            .add_typed(crate::reminders::EntryKind::Note, text, offset_secs)
+                            .is_some();
+                        if added {
+                            rt.state.search_query = "notes".to_string();
+                        }
+                        added
                     } else if let Some(id_s) = op.strip_prefix("toggle:") {
                         id_s.parse::<u64>()
                             .ok()
                             .is_some_and(|id| rt.state.reminders.toggle_done(id))
+                    } else if let Some(id_s) = op.strip_prefix("del:") {
+                        let removed = id_s
+                            .parse::<u64>()
+                            .ok()
+                            .is_some_and(|id| rt.state.reminders.delete(id));
+                        if removed {
+                            rt.state.search_query.clear();
+                        }
+                        removed
                     } else if op == "clear" {
                         rt.state.reminders.clear_done()
+                    } else if op == "clear:todo" {
+                        rt.state.reminders.clear_done_kind(Some(crate::reminders::EntryKind::Todo))
+                    } else if op == "clear:rem" {
+                        rt.state.reminders.clear_done_kind(Some(crate::reminders::EntryKind::Reminder))
                     } else {
                         false
                     };
@@ -380,6 +438,7 @@ pub fn launch_item_safe(item: &ItemConfig) {
                         if let Some(dir) = rt.state.config_path.parent() {
                             rt.state.reminders.save(dir);
                         }
+                        rt.state.rebuild_pages();
                         rt.state.rebuild_displayed();
                     }
                 }
