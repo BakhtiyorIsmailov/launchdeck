@@ -1,5 +1,5 @@
 //! Native usage and limit collector. Reads local tool logs and asks the official CLIs for limits.
-//! Never reads credentials, cookies or prompt text, and runs `agy` only when the user asks.
+//! Never reads credentials, cookies or prompt text; checks Claude, Codex, and Antigravity in parallel (0 model tokens).
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -1535,7 +1535,7 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
             match a.kind.as_str() {
                 "claude" => age > if asked { 30 } else { 300 },
                 "codex" => age > if asked { 15 } else { 300 },
-                "antigravity" => asked && age > 15, // prevents rapid double-click spam
+                "antigravity" => age > if asked { 15 } else { 300 },
                 _ => false,
             }
         })
@@ -1543,26 +1543,54 @@ pub fn collect(cfg: &MonitorConfig, dir: &Path, check: &Check, publish: &dyn Fn(
 
     let mut problems = Vec::new();
     let sessions = collect_today_sessions(&accounts, offset, now);
-    for acc in due {
-        publish(snapshot(cfg, &scanned, &readings, &sessions, &format!("Checking {}…", acc.label)));
-        let result = match acc.kind.as_str() {
-            "claude" => check_claude(&acc.label, offset),
-            "codex" => check_codex(acc),
-            _ => check_agy(acc),
+    if !due.is_empty() {
+        let labels = if due.len() == 1 {
+            due[0].label.clone()
+        } else {
+            format!("{} accounts", due.len())
         };
-        match result {
-            Ok(found) => {
-                readings.retain(|r| r.account != acc.label);
-                readings.extend(found);
-                readings_dirty = true;
-                save_cache(dir, &readings);
+        publish(snapshot(cfg, &scanned, &readings, &sessions, &format!("Checking {labels}…")));
+        let (tx, rx) = std::sync::mpsc::channel::<(&MonitorAccount, Result<Vec<Reading>, String>)>();
+        std::thread::scope(|s| {
+            for &acc in &due {
+                let tx = tx.clone();
+                s.spawn(move || {
+                    let result = match acc.kind.as_str() {
+                        "claude" => check_claude(&acc.label, offset),
+                        "codex" => check_codex(acc),
+                        _ => check_agy(acc),
+                    };
+                    let _ = tx.send((acc, result));
+                });
             }
-            Err(why) => {
-                let msg = format!("{}: {why}", acc.label);
-                crate::log_diagnostic(&format!("usage check failed: {msg}"));
-                problems.push(msg);
+            drop(tx);
+            let mut done = 0usize;
+            while let Ok((acc, result)) = rx.recv() {
+                done += 1;
+                match result {
+                    Ok(found) => {
+                        readings.retain(|r| r.account != acc.label);
+                        readings.extend(found);
+                        readings_dirty = true;
+                        save_cache(dir, &readings);
+                    }
+                    Err(why) => {
+                        let msg = format!("{}: {why}", acc.label);
+                        crate::log_diagnostic(&format!("usage check failed: {msg}"));
+                        problems.push(msg);
+                    }
+                }
+                let remaining = due.len().saturating_sub(done);
+                let note = if !problems.is_empty() {
+                    problems.join("  ·  ")
+                } else if remaining > 0 {
+                    format!("Checking {remaining} more…")
+                } else {
+                    String::new()
+                };
+                publish(snapshot(cfg, &scanned, &readings, &sessions, &note));
             }
-        }
+        });
     }
     if readings_dirty {
         save_cache(dir, &readings);

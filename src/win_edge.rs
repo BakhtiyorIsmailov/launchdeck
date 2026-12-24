@@ -1,4 +1,5 @@
 //! Edge dock / Dynamic Island window proc, single-DIB ease-out morph animation, leave grace, Pomodoro timer, and File Shelf drop target.
+use crate::collect::Check;
 use crate::config::{save_config, EdgePosition};
 use crate::media::{media_next, media_play_pause, media_prev, query_media};
 use crate::shelf::extract_drop_paths;
@@ -10,7 +11,7 @@ use crate::win_shell::{
     is_foreground_fullscreen, local_second, resolve_monitor_work_area, WM_DROPFILES_MSG,
     WM_MOUSELEAVE_MSG, WM_NCHITTEST_MSG, SPI_SETWORKAREA_ID,
 };
-use crate::{spawn_news_fetch, spawn_weather_fetch, Runtime, RT};
+use crate::{spawn_news_fetch, spawn_usage_fetch, spawn_weather_fetch, Runtime, RT};
 use std::cell::Cell;
 use std::mem::size_of;
 use std::time::Instant;
@@ -769,6 +770,7 @@ pub unsafe extern "system" fn edge_wnd_proc(
                 apply_edge_placement(p);
             } else if start_expand {
                 refresh_media_safe();
+                spawn_usage_fetch(Check::Passive);
                 spawn_weather_fetch(false);
                 spawn_news_fetch(false);
                 begin_morph(hwnd, true);
