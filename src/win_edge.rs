@@ -38,6 +38,7 @@ const TIMER_MEDIA_REFRESH: usize = 5;
 const TIMER_REMINDER: usize = 6;
 const TIMER_TICKER: usize = 7;
 const TIMER_TOAST: usize = 8;
+const TIMER_TASK_DIGEST: usize = 9;
 const TOAST_MS: u32 = 4200;
 
 const IDLE_PILL_H: f32 = 28.0;
@@ -103,15 +104,22 @@ pub fn sync_reminder_timer() {
         let guard = c.borrow();
         let rt = guard.as_ref()?;
         if !rt.state.config.general.show_reminders {
-            return Some((rt.edge_hwnd, None));
+            return Some((rt.edge_hwnd, None, None));
         }
-        Some((rt.edge_hwnd, rt.state.reminders.next_timer_ms()))
+        let digest_ms = (rt.state.config.general.task_remind_mins > 0
+            && rt.state.reminders.active_actionable_count() > 0)
+            .then(|| (rt.state.config.general.task_remind_mins.min(720)) * 60_000);
+        Some((rt.edge_hwnd, rt.state.reminders.next_timer_ms(), digest_ms))
     });
-    let Some((hwnd, next_ms)) = info else { return };
+    let Some((hwnd, next_ms, digest_ms)) = info else { return };
     unsafe {
         let _ = KillTimer(hwnd, TIMER_REMINDER);
         if let Some(ms) = next_ms {
             let _ = SetTimer(hwnd, TIMER_REMINDER, ms, None);
+        }
+        let _ = KillTimer(hwnd, TIMER_TASK_DIGEST);
+        if let Some(ms) = digest_ms {
+            let _ = SetTimer(hwnd, TIMER_TASK_DIGEST, ms, None);
         }
     }
 }
@@ -671,6 +679,30 @@ pub unsafe extern "system" fn edge_wnd_proc(
                         }
                     });
                     position_edge_safe();
+                }
+                TIMER_TASK_DIGEST => {
+                    let _ = KillTimer(hwnd, TIMER_TASK_DIGEST);
+                    let nudge = RT.with(|c| {
+                        let guard = c.borrow();
+                        let rt = guard.as_ref()?;
+                        if !rt.state.config.general.show_reminders
+                            || rt.state.config.general.task_remind_mins == 0
+                        {
+                            return None;
+                        }
+                        let count = rt.state.reminders.active_actionable_count();
+                        let top = rt.state.reminders.top_active()?;
+                        let msg = if count > 1 {
+                            format!("{} (+{} more)", top.text, count - 1)
+                        } else {
+                            top.text.clone()
+                        };
+                        Some(msg)
+                    });
+                    if let Some(msg) = nudge {
+                        let _ = show_island_toast_safe("REM".to_string(), msg);
+                    }
+                    sync_reminder_timer();
                 }
                 TIMER_TICKER => {
                     let mut pt = POINT::default();

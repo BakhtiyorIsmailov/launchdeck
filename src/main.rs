@@ -24,6 +24,7 @@ mod weather;
 mod win_edge;
 mod win_menus;
 mod win_panel;
+mod win_quick;
 mod win_shell;
 
 pub use crate::win_shell::log_diagnostic;
@@ -363,6 +364,7 @@ fn main() {
         sync_reminder_timer();
         refresh_media_safe();
         position_edge_safe();
+        crate::win_quick::init_quick_windows(hinstance);
         {
             let (hwnd_raw, accounts, enabled) = RT.with(|c| {
                 let guard = c.borrow();
@@ -408,8 +410,10 @@ fn main() {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !crate::win_quick::handle_quick_msg(&msg) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
         if fg_hook != 0 {

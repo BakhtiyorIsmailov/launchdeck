@@ -179,6 +179,7 @@ pub fn show_panel_safe() {
             let _ = InvalidateRect(p.panel_hwnd, None, false);
         }
         position_edge_safe();
+        crate::win_quick::position_quick_safe();
     }
     refresh_media_safe();
     spawn_usage_fetch(Check::Passive);
@@ -205,6 +206,7 @@ pub fn hide_panel_safe() {
             let _ = ShowWindow(panel_hwnd, SW_HIDE);
         }
         position_edge_safe();
+        crate::win_quick::position_quick_safe();
         if trim {
             trim_working_set();
         }
@@ -445,6 +447,7 @@ pub fn launch_item_safe(item: &ItemConfig) {
             });
             sync_reminder_timer();
             position_edge_safe();
+            crate::win_quick::position_quick_safe();
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -562,6 +565,15 @@ pub fn launch_item_safe(item: &ItemConfig) {
                         need_news = g.show_news;
                     }
                     "show_reminders" => g.show_reminders = !g.show_reminders,
+                    "show_quick_tasks" => g.show_quick_tasks = !g.show_quick_tasks,
+                    "task_remind_mins" => {
+                        g.task_remind_mins = match g.task_remind_mins {
+                            0 => 30,
+                            30 => 60,
+                            60 => 120,
+                            _ => 0,
+                        };
+                    }
                     "show_today_sessions" => g.show_today_sessions = !g.show_today_sessions,
                     "notify_on_finish" => {
                         g.notify_on_finish = !g.notify_on_finish;

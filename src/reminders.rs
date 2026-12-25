@@ -209,6 +209,13 @@ impl RemindersState {
         self.items.iter().any(|r| r.done)
     }
 
+    pub fn active_actionable_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|r| !r.done && r.kind != EntryKind::Note)
+            .count()
+    }
+
     /// Nearest undone reminder or to-do (plain notes stay on the Tasks tab only).
     pub fn top_active(&self) -> Option<&ReminderItem> {
         self.items

@@ -698,6 +698,13 @@ impl AppState {
         push("Weather City", city_sub, "weather_refresh", "CT", "#38BDF8", "Island & Widgets");
         push("News Headlines", format!("Status: {} · RSS in Island", onoff(g.show_news)), "show_news", onoff(g.show_news), acc(g.show_news), "Island & Widgets");
         push("Reminders", format!("Status: {} · Local notes & alerts", onoff(g.show_reminders)), "show_reminders", onoff(g.show_reminders), acc(g.show_reminders), "Island & Widgets");
+        push("Quick Tasks Corner", format!("Status: {} · Top-left + fast input", onoff(g.show_quick_tasks)), "show_quick_tasks", onoff(g.show_quick_tasks), acc(g.show_quick_tasks), "Island & Widgets");
+        let cyc_lbl = match g.task_remind_mins {
+            0 => "Off".to_string(),
+            m if m < 60 => format!("{m}m"),
+            m => format!("{}h", m / 60),
+        };
+        push("Task Remind Cycle", format!("Every {cyc_lbl} · Click to cycle"), "task_remind_mins", &cyc_lbl, acc(g.task_remind_mins > 0), "Island & Widgets");
         push("AI Limit LEDs", format!("Status: {} · Quotas in Island", onoff(g.show_island_limits)), "show_island_limits", onoff(g.show_island_limits), acc(g.show_island_limits), "Island & Widgets");
         push("Today's Sessions", format!("Status: {} · Sessions tab & search", onoff(g.show_today_sessions)), "show_today_sessions", onoff(g.show_today_sessions), acc(g.show_today_sessions), "Island & Widgets");
         push("AI Done Alerts", format!("Status: {} · Notify when chats finish", onoff(g.notify_on_finish)), "notify_on_finish", onoff(g.notify_on_finish), acc(g.notify_on_finish), "Island & Widgets");

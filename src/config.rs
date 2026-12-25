@@ -169,6 +169,10 @@ pub struct GeneralConfig {
     pub news_refresh_mins: u32,
     /// Show local persistent reminders in Dynamic Island & `rem` search prefix.
     pub show_reminders: bool,
+    /// Show the compact top-left corner Quick Tasks & Notes trigger pill.
+    pub show_quick_tasks: bool,
+    /// Periodic gentle task reminder interval in minutes (`0` = timed reminders only).
+    pub task_remind_mins: u32,
     /// Show AI quota LEDs / bars inside the Dynamic Island.
     pub show_island_limits: bool,
     /// Show today's active AI agent sessions on the Limits page and `sessions` search.
@@ -281,6 +285,8 @@ impl Default for GeneralConfig {
             news_feed_url: String::new(),
             news_refresh_mins: 30,
             show_reminders: true,
+            show_quick_tasks: true,
+            task_remind_mins: 60,
             show_island_limits: true,
             show_today_sessions: true,
             notify_on_finish: true,

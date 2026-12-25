@@ -360,6 +360,7 @@ pub unsafe extern "system" fn win_event_proc(
         crate::win_edge::refresh_media_safe();
     }
     crate::win_edge::position_edge_safe();
+    crate::win_quick::position_quick_safe();
 }
 
 pub fn register_tray_icon(hwnd: HWND, icon: Option<HICON>, tooltip: &str, modify: bool) {
