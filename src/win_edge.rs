@@ -171,7 +171,7 @@ pub fn refresh_media_safe() {
     }
 }
 
-fn idle_dims(rt: &Runtime, max_lw: f32) -> (f32, f32) {
+pub fn idle_dims(rt: &Runtime, max_lw: f32) -> (f32, f32) {
     let g = &rt.state.config.general;
     if rt.state.timer.is_active() {
         return (88.0f32.min(max_lw), IDLE_PILL_H);
@@ -464,6 +464,7 @@ fn begin_morph(edge_hwnd: HWND, expand: bool) {
     if !is_island {
         sync_ticker_timer();
         position_edge_safe();
+        crate::win_quick::position_quick_safe();
         return;
     }
     let target = if expand { 1.0 } else { 0.0 };
@@ -479,6 +480,7 @@ fn begin_morph(edge_hwnd: HWND, expand: bool) {
         });
         sync_ticker_timer();
         position_edge_safe();
+        crate::win_quick::position_quick_safe();
         return;
     }
     ANIM_START.with(|s| s.set(Some(Instant::now())));
@@ -491,6 +493,7 @@ fn begin_morph(edge_hwnd: HWND, expand: bool) {
         }
     });
     sync_ticker_timer();
+    crate::win_quick::position_quick_safe();
     unsafe {
         let _ = SetTimer(edge_hwnd, TIMER_ANIM, anim_frame_ms(), None);
     }
@@ -555,6 +558,7 @@ pub fn show_island_toast_safe(agent: String, title: String) -> bool {
                 let _ = SetTimer(hwnd, TIMER_TOAST, TOAST_MS, None);
             }
             position_edge_safe();
+            crate::win_quick::position_quick_safe();
             true
         }
     }
@@ -608,6 +612,9 @@ pub unsafe extern "system" fn edge_wnd_proc(
                         ANIM_START.with(|s| s.set(None));
                     }
                     position_edge_safe();
+                    if done {
+                        crate::win_quick::position_quick_safe();
+                    }
                 }
                 TIMER_LEAVE => {
                     let _ = KillTimer(hwnd, TIMER_LEAVE);
@@ -679,6 +686,7 @@ pub unsafe extern "system" fn edge_wnd_proc(
                         }
                     });
                     position_edge_safe();
+                    crate::win_quick::position_quick_safe();
                 }
                 TIMER_TASK_DIGEST => {
                     let _ = KillTimer(hwnd, TIMER_TASK_DIGEST);

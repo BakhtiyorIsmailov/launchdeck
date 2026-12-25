@@ -1,4 +1,4 @@
-//! Top-left corner Quick Tasks & Notes floating trigger and native fast-capture popup.
+//! Dynamic Island companion Quick Tasks & Notes bubble and native fast-capture popup.
 //! Writes straight to `reminders.tsv` so the `Tasks` tab, Island reminder row, and timers stay synced.
 //! Zero polling; hides automatically during fullscreen games/movies (`0.00%` idle CPU).
 use crate::commands::parse_duration_secs;
@@ -264,8 +264,26 @@ pub fn position_quick_safe() {
         let lh = 28.0;
         let px_w = (lw * scale).round() as i32;
         let px_h = (lh * scale).round() as i32;
-        let x = work.left + (8.0 * scale).round() as i32;
-        let y = work.top + (4.0 * scale).round() as i32;
+        let (x, y) = if g.edge_button == crate::config::EdgePosition::Island {
+            // Hide while the Island is expanding/expanded or showing a toast so nothing collides.
+            if rt.state.island_morph > 0.05 || rt.state.island_target_expanded || rt.state.island_toast.is_some() {
+                return Some((false, 0, 0, 0, 0, 0usize, false, Theme::from_name(&g.theme)));
+            }
+            let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
+            let (idle_w, idle_h) = crate::win_edge::idle_dims(rt, max_lw);
+            let center_x = (work.left + work.right) / 2;
+            let island_left = center_x - (idle_w * scale * 0.5).round() as i32;
+            let gap = (8.0 * scale).round() as i32;
+            let bx = (island_left - gap - px_w).max(work.left + gap);
+            let by = if g.island_style == "notch" {
+                work.top + (((idle_h - lh) * 0.5).max(0.0) * scale).round() as i32
+            } else {
+                work.top + (4.0 * scale).round() as i32
+            };
+            (bx, by)
+        } else {
+            (work.left + (8.0 * scale).round() as i32, work.top + (4.0 * scale).round() as i32)
+        };
         Some((true, x, y, px_w, px_h, count, has_due, Theme::from_name(&g.theme)))
     });
     let Some((vis, x, y, w, h, _count, has_due, theme)) = info else { return };
@@ -310,14 +328,25 @@ fn layout_popup() {
     let cfg = RT.with(|c| {
         let guard = c.borrow();
         let rt = guard.as_ref()?;
-        let (_, work) = resolve_monitor_work_area(&rt.state.config.general.island_monitor, None);
-        Some((work, Theme::from_name(&rt.state.config.general.theme)))
+        let g = &rt.state.config.general;
+        let (_, work) = resolve_monitor_work_area(&g.island_monitor, None);
+        let scale = get_dpi_scale(ph);
+        let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
+        let idle_w = crate::win_edge::idle_dims(rt, max_lw).0;
+        Some((work, g.edge_button == crate::config::EdgePosition::Island, idle_w, Theme::from_name(&g.theme)))
     });
-    let Some((work, theme)) = cfg else { return };
+    let Some((work, is_island, idle_w, theme)) = cfg else { return };
     let scale = get_dpi_scale(ph);
     let px_w = (324.0 * scale).round() as i32;
     let px_h = (popup_logical_height(rows) * scale).round() as i32;
-    let x = work.left + (8.0 * scale).round() as i32;
+    let pad = (8.0 * scale).round() as i32;
+    let x = if is_island {
+        let center_x = (work.left + work.right) / 2;
+        let island_left = center_x - (idle_w * scale * 0.5).round() as i32;
+        (island_left - pad - px_w).clamp(work.left + pad, (work.right - px_w - pad).max(work.left + pad))
+    } else {
+        work.left + pad
+    };
     let y = work.top + (38.0 * scale).round() as i32;
     let (fr, _) = get_fonts(scale);
 
