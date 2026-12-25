@@ -698,7 +698,7 @@ impl AppState {
         push("Weather City", city_sub, "weather_refresh", "CT", "#38BDF8", "Island & Widgets");
         push("News Headlines", format!("Status: {} · RSS in Island", onoff(g.show_news)), "show_news", onoff(g.show_news), acc(g.show_news), "Island & Widgets");
         push("Reminders", format!("Status: {} · Local notes & alerts", onoff(g.show_reminders)), "show_reminders", onoff(g.show_reminders), acc(g.show_reminders), "Island & Widgets");
-        push("Quick Tasks Corner", format!("Status: {} · Top-left + fast input", onoff(g.show_quick_tasks)), "show_quick_tasks", onoff(g.show_quick_tasks), acc(g.show_quick_tasks), "Island & Widgets");
+        push("Quick Tasks Corner", format!("Status: {} · Top-right + fast input", onoff(g.show_quick_tasks)), "show_quick_tasks", onoff(g.show_quick_tasks), acc(g.show_quick_tasks), "Island & Widgets");
         let cyc_lbl = match g.task_remind_mins {
             0 => "Off".to_string(),
             m if m < 60 => format!("{m}m"),

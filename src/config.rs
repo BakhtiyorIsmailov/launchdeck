@@ -169,7 +169,7 @@ pub struct GeneralConfig {
     pub news_refresh_mins: u32,
     /// Show local persistent reminders in Dynamic Island & `rem` search prefix.
     pub show_reminders: bool,
-    /// Show the compact top-left corner Quick Tasks & Notes trigger pill.
+    /// Show the compact top-right corner Quick Tasks & Notes trigger pill.
     pub show_quick_tasks: bool,
     /// Periodic gentle task reminder interval in minutes (`0` = timed reminders only).
     pub task_remind_mins: u32,
