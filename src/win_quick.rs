@@ -260,8 +260,8 @@ pub fn position_quick_safe() {
         let scale = get_dpi_scale(qh);
         let count = rt.state.reminders.active_actionable_count();
         let has_due = !rt.state.reminders.due_now_items().is_empty();
-        let lw = if count > 0 { 48.0 } else { 28.0 };
-        let lh = 28.0;
+        let lw = if count > 0 { 44.0 } else { 22.0 };
+        let lh = 22.0;
         let px_w = (lw * scale).round() as i32;
         let px_h = (lh * scale).round() as i32;
         let (x, y) = if g.edge_button == crate::config::EdgePosition::Island {
@@ -273,12 +273,14 @@ pub fn position_quick_safe() {
             let (idle_w, idle_h) = crate::win_edge::idle_dims(rt, max_lw);
             let center_x = (work.left + work.right) / 2;
             let island_left = center_x - (idle_w * scale * 0.5).round() as i32;
-            let gap = (8.0 * scale).round() as i32;
-            let bx = (island_left - gap - px_w).max(work.left + gap);
+            // Island renderer leaves `3.0` logical px transparent `pad_x`, so `1.0` here yields a crisp ~4px visual gap.
+            let gap = (1.0 * scale).round() as i32;
+            let edge_pad = (8.0 * scale).round() as i32;
+            let bx = (island_left - gap - px_w).max(work.left + edge_pad);
             let by = if g.island_style == "notch" {
-                work.top + (((idle_h - lh) * 0.5).max(0.0) * scale).round() as i32
+                work.top + (((idle_h - 5.0 - lh) * 0.5).max(0.0) * scale).round() as i32
             } else {
-                work.top + (4.0 * scale).round() as i32
+                work.top + (5.5 * scale).round() as i32
             };
             (bx, by)
         } else {
@@ -343,11 +345,12 @@ fn layout_popup() {
     let x = if is_island {
         let center_x = (work.left + work.right) / 2;
         let island_left = center_x - (idle_w * scale * 0.5).round() as i32;
-        (island_left - pad - px_w).clamp(work.left + pad, (work.right - px_w - pad).max(work.left + pad))
+        let gap = (1.0 * scale).round() as i32;
+        (island_left - gap - px_w).clamp(work.left + pad, (work.right - px_w - pad).max(work.left + pad))
     } else {
         work.left + pad
     };
-    let y = work.top + (38.0 * scale).round() as i32;
+    let y = work.top + (34.0 * scale).round() as i32;
     let (fr, _) = get_fonts(scale);
 
     apply_dwm_chrome(ph, &theme);
