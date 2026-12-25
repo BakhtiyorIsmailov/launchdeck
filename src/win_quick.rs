@@ -1,4 +1,4 @@
-//! Top-right corner Quick Tasks & Notes floating trigger and native fast-capture popup.
+//! Top-left corner Quick Tasks & Notes floating trigger and native fast-capture popup.
 //! Writes straight to `reminders.tsv` so the `Tasks` tab, Island reminder row, and timers stay synced.
 //! Zero polling; hides automatically during fullscreen games/movies (`0.00%` idle CPU).
 use crate::commands::parse_duration_secs;
@@ -264,7 +264,7 @@ pub fn position_quick_safe() {
         let lh = 28.0;
         let px_w = (lw * scale).round() as i32;
         let px_h = (lh * scale).round() as i32;
-        let x = work.right - px_w - (8.0 * scale).round() as i32;
+        let x = work.left + (8.0 * scale).round() as i32;
         let y = work.top + (4.0 * scale).round() as i32;
         Some((true, x, y, px_w, px_h, count, has_due, Theme::from_name(&g.theme)))
     });
@@ -317,7 +317,7 @@ fn layout_popup() {
     let scale = get_dpi_scale(ph);
     let px_w = (324.0 * scale).round() as i32;
     let px_h = (popup_logical_height(rows) * scale).round() as i32;
-    let x = work.right - px_w - (8.0 * scale).round() as i32;
+    let x = work.left + (8.0 * scale).round() as i32;
     let y = work.top + (38.0 * scale).round() as i32;
     let (fr, _) = get_fonts(scale);
 
