@@ -1937,8 +1937,8 @@ impl Renderer {
         let rim = if open {
             with_alpha(rgb(124, 92, 255), 0.78)
         } else if toast_view {
-            let is_rem = state.island_toast.as_ref().is_some_and(|(b, _)| b == "REM");
-            with_alpha(if is_rem { theme.status_warn } else { theme.status_ok }, 0.72)
+            let is_warn = state.island_toast_kind != 0;
+            with_alpha(if is_warn { theme.status_warn } else { theme.status_ok }, 0.72)
         } else if state.timer.is_active() {
             with_alpha(theme.status_warn, 0.72)
         } else if (hovered || morph > 0.5) && worst >= BarKind::Warning {
@@ -1976,7 +1976,7 @@ impl Renderer {
 
         if toast_view {
             if let Some((ref badge, ref title)) = state.island_toast {
-                let is_rem = badge == "REM";
+                let is_rem = state.island_toast_kind != 0;
                 let accent = if is_rem { theme.status_warn } else { theme.status_ok };
                 let accent_txt = if is_rem { theme.text_warn } else { theme.text_ok };
                 let mid_y = pill.y + pill.h * 0.5;
@@ -2002,7 +2002,7 @@ impl Renderer {
                     );
                 }
                 let bx = cx + 14.0;
-                let bw = if is_rem { 34.0 } else { 26.0 };
+                let bw = if badge.len() >= 3 { 34.0 } else { 26.0 };
                 let badge_rect = RectF::new(bx, mid_y - 8.5, bw, 17.0);
                 fill_rr(&rt, &brush, badge_rect, 5.0, with_alpha(theme.island_text, 0.12));
                 self.draw_text_on(&rt, &brush, badge, &self.fmt_pill, badge_rect, accent_txt, false);

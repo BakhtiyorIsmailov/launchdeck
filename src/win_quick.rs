@@ -187,7 +187,7 @@ pub fn init_quick_windows(hinstance: HINSTANCE) {
             );
             if let Ok(edit) = eh {
                 EDIT_HWND.with(|h| h.set(edit.0 as isize));
-                let cue = wide_null("Fast task, note: ..., or 15m / 14:30 ...");
+                let cue = wide_null("Task, note: ..., 15m ..., or CL 5h / CX 7d ...");
                 let _ = SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
             }
         }
@@ -688,9 +688,9 @@ unsafe extern "system" fn quick_pop_proc(
                 draw_text(hdc, lbl, r_px(x, 48.0, w, 21.0), if active { col } else { rgb_cr(148, 163, 184) }, fb, DT_CENTER.0);
             }
 
-            let (rows, use_24h, off) = RT.with(|c| {
+            let (rows, use_24h, off, snap_opt) = RT.with(|c| {
                 let guard = c.borrow();
-                let Some(rt) = guard.as_ref() else { return (Vec::new(), true, 0) };
+                let Some(rt) = guard.as_ref() else { return (Vec::new(), true, 0, None) };
                 let list: Vec<ReminderItem> = rt
                     .state
                     .reminders
@@ -704,18 +704,35 @@ unsafe extern "system" fn quick_pop_proc(
                     list,
                     rt.state.config.general.clock_24h,
                     (rt.state.config.monitor.utc_offset_hours * 3600.0) as i64,
+                    rt.state.usage.clone(),
                 )
             });
+            let now = crate::usage::unix_now();
 
             for (i, item) in rows.iter().enumerate() {
                 let ry = 76.0 + (i as f32) * 24.0;
-                let (tag, col, text) = match item.kind {
-                    EntryKind::Reminder => {
-                        let (l, due) = format_reminder_line(item, use_24h, off);
-                        ("RM", if due { rgb_cr(245, 158, 11) } else { rgb_cr(251, 191, 36) }, l)
+                let (tag, col, text) = if !item.target.is_empty() {
+                    let short = item.target.split_once(':').map(|(a, _)| a).unwrap_or("AI");
+                    let live = snap_opt
+                        .as_ref()
+                        .filter(|s| s.online)
+                        .and_then(|s| crate::usage::quota_window_for(s, &item.target));
+                    let lbl = if let Some((_, _, left, reset_at)) = live {
+                        let wait = crate::usage::time_until_short_at(reset_at, now).unwrap_or_else(|| "now".into());
+                        format!("{wait} · {} · {}", crate::usage::fmt_pct(left), item.text)
+                    } else {
+                        format!("{} · {}", crate::reminders::format_target_tag(&item.target), item.text)
+                    };
+                    (short, rgb_cr(245, 158, 11), lbl)
+                } else {
+                    match item.kind {
+                        EntryKind::Reminder => {
+                            let (l, due) = format_reminder_line(item, use_24h, off);
+                            ("RM", if due { rgb_cr(245, 158, 11) } else { rgb_cr(251, 191, 36) }, l)
+                        }
+                        EntryKind::Todo => ("TD", rgb_cr(56, 189, 248), item.text.clone()),
+                        EntryKind::Note => ("NT", rgb_cr(167, 139, 250), item.text.clone()),
                     }
-                    EntryKind::Todo => ("TD", rgb_cr(56, 189, 248), item.text.clone()),
-                    EntryKind::Note => ("NT", rgb_cr(167, 139, 250), item.text.clone()),
                 };
                 draw_pill(hdc, r_px(12.0, ry + 3.0, 26.0, 16.0), (6.0 * scale).round() as i32, rgb_cr(24, 30, 42), col);
                 draw_text(hdc, tag, r_px(12.0, ry + 3.0, 26.0, 16.0), col, fb, DT_CENTER.0);
@@ -725,7 +742,7 @@ unsafe extern "system" fn quick_pop_proc(
             let fy = if rows.is_empty() { 76.0 } else { 76.0 + (rows.len() as f32) * 24.0 + 3.0 };
             draw_text(
                 hdc,
-                "Enter saves · Esc closes · 15m / 14:30 sets timer",
+                "Enter saves · Esc · CL 5h / CX 7d / A1 7d tags reset",
                 r_px(12.0, fy, 300.0, 16.0),
                 rgb_cr(100, 116, 139),
                 fr,

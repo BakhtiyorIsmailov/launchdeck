@@ -574,6 +574,7 @@ pub fn launch_item_safe(item: &ItemConfig) {
                             _ => 0,
                         };
                     }
+                    "quota_renew_alerts" => g.quota_renew_alerts = !g.quota_renew_alerts,
                     "show_today_sessions" => g.show_today_sessions = !g.show_today_sessions,
                     "notify_on_finish" => {
                         g.notify_on_finish = !g.notify_on_finish;
@@ -761,6 +762,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 None
             });
             if let Some((panel_vis, is_island, edge_hwnd)) = redraw {
+                sync_reminder_timer();
                 if panel_vis {
                     let _ = InvalidateRect(hwnd, None, false);
                 }

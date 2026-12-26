@@ -631,6 +631,62 @@ pub fn island_dual_pills(snap: &UsageSnapshot) -> Vec<IslandAccountDual> {
         .collect()
 }
 
+/// Live `(short_label, is_weekly, pct_left, reset_at)` for a target tag like `"CL:5H"`, `"CX:7D"`, or `"A1:7D"`.
+/// Uses Gemini's own pool for split-pool Antigravity accounts.
+pub fn quota_window_for(snap: &UsageSnapshot, tag: &str) -> Option<(String, bool, f64, i64)> {
+    let (short_raw, win_raw) = tag.trim().split_once(':')?;
+    let want_short = short_raw.trim().to_ascii_uppercase();
+    let weekly = win_raw.trim().eq_ignore_ascii_case("7D");
+    for (short, w, is_w) in quota_renew_candidates_raw(snap) {
+        if short == want_short && is_w == weekly {
+            if let Some(left) = w.pct_left {
+                return Some((short, weekly, left.clamp(0.0, 100.0), w.reset_at));
+            }
+        }
+    }
+    None
+}
+
+/// All active quota windows `(short, is_weekly, pct_left, reset_at)` with a future `reset_at`.
+pub fn quota_renew_candidates(snap: &UsageSnapshot) -> Vec<(String, bool, f64, i64)> {
+    quota_renew_candidates_raw(snap)
+        .into_iter()
+        .filter_map(|(short, w, weekly)| {
+            let left = w.pct_left?.clamp(0.0, 100.0);
+            (w.reset_at > 0).then_some((short, weekly, left, w.reset_at))
+        })
+        .collect()
+}
+
+fn quota_renew_candidates_raw(snap: &UsageSnapshot) -> Vec<(String, &WindowUsage, bool)> {
+    let mut out = Vec::new();
+    for acc in &snap.accounts {
+        let base = base_account_label(&acc.label).to_ascii_lowercase();
+        let short = if !acc.short_label.trim().is_empty() {
+            acc.short_label.trim().to_ascii_uppercase()
+        } else {
+            match base.as_str() {
+                "claude code" => "CL".to_string(),
+                "chatgpt codex" => "CX".to_string(),
+                "antigravity 1" | "antigravity" => "A1".to_string(),
+                _ => continue,
+            }
+        };
+        let (w5, w7) = if let Some([g5, g7, _, _]) = &acc.split_pools {
+            (g5, g7)
+        } else {
+            (&acc.five_hour, &acc.weekly)
+        };
+        if w5.is_quota && w5.pct_left.is_some() {
+            out.push((short.clone(), w5, false));
+        }
+        if w7.is_quota && w7.pct_left.is_some() {
+            out.push((short, w7, true));
+        }
+    }
+    out
+}
+
 /// Human-friendly short age label (e.g. "just now", "4m ago", "2h ago").
 pub fn fmt_age(captured_at: i64) -> Option<String> {
     if captured_at <= 0 {

@@ -184,6 +184,8 @@ pub struct AppState {
     pub island_leave_pending: bool,
     /// Temporary iPhone-style Dynamic Island completion toast: `(short_badge, title)`.
     pub island_toast: Option<(String, String)>,
+    /// `0` = AI done (emerald -> Sessions), `1` = reminder/task (amber -> Tasks), `2` = quota nudge (amber -> Limits).
+    pub island_toast_kind: u8,
     pub last_panel_dims: (f32, f32),
 }
 
@@ -375,6 +377,7 @@ impl AppState {
             island_target_expanded: false,
             island_leave_pending: false,
             island_toast: None,
+            island_toast_kind: 0,
             last_panel_dims: dims,
         };
         s.rebuild_pages();
@@ -567,9 +570,54 @@ impl AppState {
     fn build_tasks_page(&self) -> VirtualPage {
         let offset_secs = (self.config.monitor.utc_offset_hours * 3600.0) as i64;
         let use_24h = self.config.general.clock_24h;
+        let now = crate::usage::unix_now();
         let mut items = Vec::new();
 
-        for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Reminder) {
+        for r in self.reminders.items.iter().filter(|r| !r.target.is_empty()) {
+            let live = self
+                .usage
+                .as_ref()
+                .filter(|s| s.online)
+                .and_then(|s| crate::usage::quota_window_for(s, &r.target));
+            let tag = crate::reminders::format_target_tag(&r.target);
+            let badge = r
+                .target
+                .split_once(':')
+                .map(|(a, _)| a)
+                .unwrap_or("AI");
+            let (title, sub, accent, urgent) = if r.done {
+                (format!("Done · {tag} · {}", r.text), "Click to restore".to_string(), "#22C55E", false)
+            } else if let Some((_, weekly, left, reset_at)) = live {
+                let wait = crate::usage::time_until_short_at(reset_at, now).unwrap_or_else(|| "now".to_string());
+                let pct = crate::usage::fmt_pct(left);
+                let urgent = (weekly && reset_at > now && reset_at - now <= 86_400)
+                    || (!weekly && reset_at > now && reset_at - now <= 3_600);
+                (
+                    format!("{tag} · {wait} · {}", r.text),
+                    format!("{pct} left before reset · Click to complete"),
+                    if urgent { "#F59E0B" } else { "#38BDF8" },
+                    urgent,
+                )
+            } else {
+                (
+                    format!("{tag} · {}", r.text),
+                    "Waiting for live quota data · Click to complete".to_string(),
+                    "#F59E0B",
+                    false,
+                )
+            };
+            items.push(task_card(
+                title,
+                sub,
+                format!("action:rem:toggle:{}", r.id),
+                if r.done { "OK" } else { badge },
+                accent,
+                urgent,
+                "Before Renewal",
+            ));
+        }
+
+        for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Reminder && r.target.is_empty()) {
             let (line, due) = format_reminder_line(r, use_24h, offset_secs);
             let sub = if r.done {
                 "Click to restore".to_string()
@@ -591,7 +639,7 @@ impl AppState {
             ));
         }
 
-        for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Todo) {
+        for r in self.reminders.items.iter().filter(|r| r.kind == EntryKind::Todo && r.target.is_empty()) {
             items.push(task_card(
                 if r.done { format!("Done · {}", r.text) } else { r.text.clone() },
                 if r.done { "Click to restore".into() } else { "To-do · Click to complete".into() },
@@ -635,7 +683,7 @@ impl AppState {
         ));
         items.push(task_card(
             "Add Reminder".to_string(),
-            "Type: rem 15m <text> or rem 14:30 <text>".to_string(),
+            "Type: rem 15m <text> or CL 5h <task>".to_string(),
             "action:rem:prompt:rem ".to_string(),
             "+R",
             "#F59E0B",
@@ -705,6 +753,7 @@ impl AppState {
             m => format!("{}h", m / 60),
         };
         push("Task Remind Cycle", format!("Every {cyc_lbl} · Click to cycle"), "task_remind_mins", &cyc_lbl, acc(g.task_remind_mins > 0), "Island & Widgets");
+        push("Renewal Alerts", format!("Status: {} · Warn before 5H/7D reset", onoff(g.quota_renew_alerts)), "quota_renew_alerts", onoff(g.quota_renew_alerts), acc(g.quota_renew_alerts), "Island & Widgets");
         push("AI Limit LEDs", format!("Status: {} · Quotas in Island", onoff(g.show_island_limits)), "show_island_limits", onoff(g.show_island_limits), acc(g.show_island_limits), "Island & Widgets");
         push("Today's Sessions", format!("Status: {} · Sessions tab & search", onoff(g.show_today_sessions)), "show_today_sessions", onoff(g.show_today_sessions), acc(g.show_today_sessions), "Island & Widgets");
         push("AI Done Alerts", format!("Status: {} · Notify when chats finish", onoff(g.notify_on_finish)), "notify_on_finish", onoff(g.notify_on_finish), acc(g.notify_on_finish), "Island & Widgets");

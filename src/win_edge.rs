@@ -39,7 +39,13 @@ const TIMER_REMINDER: usize = 6;
 const TIMER_TICKER: usize = 7;
 const TIMER_TOAST: usize = 8;
 const TIMER_TASK_DIGEST: usize = 9;
+const TIMER_QUOTA_NUDGE: usize = 10;
 const TOAST_MS: u32 = 4200;
+
+thread_local! {
+    static FIRED_RENEW: std::cell::RefCell<std::collections::HashSet<(String, bool, i64, i64)>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
 
 const IDLE_PILL_H: f32 = 28.0;
 
@@ -104,14 +110,15 @@ pub fn sync_reminder_timer() {
         let guard = c.borrow();
         let rt = guard.as_ref()?;
         if !rt.state.config.general.show_reminders {
-            return Some((rt.edge_hwnd, None, None));
+            return Some((rt.edge_hwnd, None, None, None));
         }
         let digest_ms = (rt.state.config.general.task_remind_mins > 0
             && rt.state.reminders.active_actionable_count() > 0)
             .then(|| (rt.state.config.general.task_remind_mins.min(720)) * 60_000);
-        Some((rt.edge_hwnd, rt.state.reminders.next_timer_ms(), digest_ms))
+        let renew_ms = next_renewal_timer_ms(rt);
+        Some((rt.edge_hwnd, rt.state.reminders.next_timer_ms(), digest_ms, renew_ms))
     });
-    let Some((hwnd, next_ms, digest_ms)) = info else { return };
+    let Some((hwnd, next_ms, digest_ms, renew_ms)) = info else { return };
     unsafe {
         let _ = KillTimer(hwnd, TIMER_REMINDER);
         if let Some(ms) = next_ms {
@@ -121,7 +128,53 @@ pub fn sync_reminder_timer() {
         if let Some(ms) = digest_ms {
             let _ = SetTimer(hwnd, TIMER_TASK_DIGEST, ms, None);
         }
+        let _ = KillTimer(hwnd, TIMER_QUOTA_NUDGE);
+        if let Some(ms) = renew_ms {
+            let _ = SetTimer(hwnd, TIMER_QUOTA_NUDGE, ms, None);
+        }
     }
+}
+
+/// Nearest upcoming unfired renewal threshold across all active 5H/7D windows.
+/// Tagged tasks always fire (`5H`: 60m/15m, `7D`: 24h/6h/1h); untagged windows fire only when `>= 25%` left.
+fn next_renewal_timer_ms(rt: &Runtime) -> Option<u32> {
+    if !rt.state.config.general.quota_renew_alerts {
+        return None;
+    }
+    let snap = rt.state.usage.as_ref().filter(|s| s.online)?;
+    let now = crate::usage::unix_now();
+    let mut best_wait_secs: Option<i64> = None;
+    FIRED_RENEW.with(|set_cell| {
+        let fired = set_cell.borrow();
+        for (short, weekly, left, reset_at) in crate::usage::quota_renew_candidates(snap) {
+            if reset_at <= now {
+                continue;
+            }
+            let has_tasks = !rt.state.reminders.tasks_for_target(&short, weekly).is_empty();
+            let worth_nudge = has_tasks
+                || (weekly && left >= 25.0)
+                || (!weekly && left >= 25.0 && left < 99.9);
+            if !worth_nudge {
+                continue;
+            }
+            let thresholds: &[i64] = if weekly { &[86_400, 21_600, 3_600] } else { &[3_600, 900] };
+            for &th in thresholds {
+                if fired.contains(&(short.clone(), weekly, reset_at, th)) {
+                    continue;
+                }
+                let trigger_at = reset_at - th;
+                let wait = if trigger_at <= now {
+                    // Already inside this alert window: gentle 30s grace after boot/refresh.
+                    30
+                } else {
+                    trigger_at - now
+                };
+                best_wait_secs = Some(best_wait_secs.map_or(wait, |cur| cur.min(wait)));
+                break;
+            }
+        }
+    });
+    best_wait_secs.map(|s| (s.clamp(1, 43_200) as u32) * 1000)
 }
 
 pub fn sync_ticker_timer() {
@@ -534,8 +587,14 @@ pub fn toggle_pomo_timer_safe() {
 }
 
 /// Shows a sleek iPhone-style alert straight out of the Dynamic Island.
+/// `kind`: `0` = AI done (emerald -> Sessions), `1` = reminder/task (amber -> Tasks), `2` = quota nudge (amber -> Limits).
 /// Returns `true` if handled by Island mode (including silent skip in fullscreen); `false` to fall back to tray toast.
 pub fn show_island_toast_safe(agent: String, title: String) -> bool {
+    let kind = if agent == "REM" { 1 } else { 0 };
+    show_island_toast_kind_safe(agent, title, kind)
+}
+
+pub fn show_island_toast_kind_safe(agent: String, title: String, kind: u8) -> bool {
     let info = RT.with(|c| {
         let mut guard = c.borrow_mut();
         let rt = guard.as_mut()?;
@@ -547,6 +606,7 @@ pub fn show_island_toast_safe(agent: String, title: String) -> bool {
             return Some((HWND::default(), true));
         }
         rt.state.island_toast = Some((agent, title));
+        rt.state.island_toast_kind = kind;
         Some((rt.edge_hwnd, false))
     });
     match info {
@@ -709,6 +769,77 @@ pub unsafe extern "system" fn edge_wnd_proc(
                     });
                     if let Some(msg) = nudge {
                         let _ = show_island_toast_safe("REM".to_string(), msg);
+                    }
+                    sync_reminder_timer();
+                }
+                TIMER_QUOTA_NUDGE => {
+                    let _ = KillTimer(hwnd, TIMER_QUOTA_NUDGE);
+                    let alert = RT.with(|c| {
+                        let guard = c.borrow();
+                        let rt = guard.as_ref()?;
+                        if !rt.state.config.general.show_reminders
+                            || !rt.state.config.general.quota_renew_alerts
+                        {
+                            return None;
+                        }
+                        let snap = rt.state.usage.as_ref().filter(|s| s.online)?;
+                        let now = crate::usage::unix_now();
+                        FIRED_RENEW.with(|set_cell| {
+                            let mut fired = set_cell.borrow_mut();
+                            let mut pick: Option<(i64, String, String, u8, (String, bool, i64, i64))> = None;
+                            for (short, weekly, left, reset_at) in crate::usage::quota_renew_candidates(snap) {
+                                if reset_at <= now {
+                                    continue;
+                                }
+                                let tasks = rt.state.reminders.tasks_for_target(&short, weekly);
+                                let worth = !tasks.is_empty()
+                                    || (weekly && left >= 25.0)
+                                    || (!weekly && left >= 25.0 && left < 99.9);
+                                if !worth {
+                                    continue;
+                                }
+                                let thresholds: &[i64] = if weekly { &[86_400, 21_600, 3_600] } else { &[3_600, 900] };
+                                for &th in thresholds {
+                                    let key = (short.clone(), weekly, reset_at, th);
+                                    if fired.contains(&key) {
+                                        continue;
+                                    }
+                                    if reset_at - now <= th {
+                                        let wait = crate::usage::time_until_short_at(reset_at, now)
+                                            .unwrap_or_else(|| "now".to_string());
+                                        let pct = crate::usage::fmt_pct(left);
+                                        let win = if weekly { "7D" } else { "5H" };
+                                        let (msg, kind) = if let Some(first) = tasks.first() {
+                                            let extra = if tasks.len() > 1 {
+                                                format!(" (+{})", tasks.len() - 1)
+                                            } else {
+                                                String::new()
+                                            };
+                                            (format!("{win} {wait} · {pct} · {}{extra}", first.text), 1)
+                                        } else {
+                                            (format!("{win} resets {wait} · {pct} left"), 2)
+                                        };
+                                        if pick.as_ref().is_none_or(|p| reset_at - now < p.0) {
+                                            pick = Some((reset_at - now, short.clone(), msg, kind, key));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some((_, short, msg, kind, key)) = pick {
+                                fired.insert(key);
+                                // Keep fired history bounded across weeks.
+                                if fired.len() > 128 {
+                                    fired.retain(|k| k.2 > now);
+                                }
+                                Some((short, msg, kind))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    if let Some((short, msg, kind)) = alert {
+                        let _ = show_island_toast_kind_safe(short, msg, kind);
                     }
                     sync_reminder_timer();
                 }
@@ -1031,9 +1162,13 @@ pub unsafe extern "system" fn edge_wnd_proc(
                 let mut guard = c.borrow_mut();
                 let rt = guard.as_mut()?;
                 if rt.state.config.general.edge_button == EdgePosition::Island {
-                    if let Some((badge, _)) = rt.state.island_toast.take() {
+                    if let Some((_badge, _)) = rt.state.island_toast.take() {
                         let _ = KillTimer(hwnd, TIMER_TOAST);
-                        let target_page = if badge == "REM" { "__tasks__" } else { "__sessions__" };
+                        let target_page = match rt.state.island_toast_kind {
+                            1 => "__tasks__",
+                            2 => "tokengauge",
+                            _ => "__sessions__",
+                        };
                         if let Some(idx) = rt.state.pages.iter().position(|p| p.id == target_page) {
                             rt.state.active_page = idx;
                             rt.state.search_query.clear();

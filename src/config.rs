@@ -173,6 +173,8 @@ pub struct GeneralConfig {
     pub show_quick_tasks: bool,
     /// Periodic gentle task reminder interval in minutes (`0` = timed reminders only).
     pub task_remind_mins: u32,
+    /// Alert via Dynamic Island before hourly (5H) or weekly (7D) AI limits renew.
+    pub quota_renew_alerts: bool,
     /// Show AI quota LEDs / bars inside the Dynamic Island.
     pub show_island_limits: bool,
     /// Show today's active AI agent sessions on the Limits page and `sessions` search.
@@ -287,6 +289,7 @@ impl Default for GeneralConfig {
             show_reminders: true,
             show_quick_tasks: true,
             task_remind_mins: 60,
+            quota_renew_alerts: true,
             show_island_limits: true,
             show_today_sessions: true,
             notify_on_finish: true,

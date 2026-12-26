@@ -1,5 +1,7 @@
 //! Local, persistent, zero-network reminders, to-do tasks, and notes (`reminders.tsv`).
-//! Zero polling; one-shot timer only when an undone timed reminder exists.
+//! Supports optional AI quota renewal tags (`CL:5H`, `CX:7D`, `A1:7D`, ...) so LaunchDeck
+//! remembers tasks that must be finished before a window resets and alerts via the Island.
+//! Zero polling; one-shot timers only when timed items exist.
 use crate::commands::parse_duration_secs;
 use crate::config::atomic_write;
 use crate::weather::local_hm;
@@ -44,6 +46,8 @@ pub struct ReminderItem {
     pub due_at: i64,
     pub done: bool,
     pub kind: EntryKind,
+    /// Optional AI quota renewal target like `"CL:5H"`, `"CX:7D"`, `"A1:7D"`, or `""`.
+    pub target: String,
     pub text: String,
 }
 
@@ -60,29 +64,92 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn normalize_account(tok: &str) -> Option<&'static str> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "cl" | "claude" => Some("CL"),
+        "cx" | "codex" | "chatgpt" => Some("CX"),
+        "a1" | "ag1" => Some("A1"),
+        "a2" | "ag2" => Some("A2"),
+        "a3" | "ag3" => Some("A3"),
+        "a4" | "ag4" => Some("A4"),
+        _ => None,
+    }
+}
+
+fn normalize_window(tok: &str) -> Option<&'static str> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "5h" | "h" | "hour" | "hourly" => Some("5H"),
+        "7d" | "d" | "w" | "week" | "weekly" => Some("7D"),
+        _ => None,
+    }
+}
+
+/// Parses optional leading `[before] <CL|CX|A1..A4> [5h|7d] <text>` into `("CL:5H", "<text>")`.
+pub fn parse_quota_target(input: &str) -> (String, String) {
+    let mut s = input.trim();
+    if let Some(rest) = s
+        .split_once(' ')
+        .and_then(|(w, r)| w.eq_ignore_ascii_case("before").then_some(r.trim()))
+    {
+        s = rest;
+    }
+    let Some((first, after_first)) = s.split_once(' ') else {
+        return (String::new(), input.trim().to_string());
+    };
+    let Some(acct) = normalize_account(first) else {
+        return (String::new(), input.trim().to_string());
+    };
+    let after_first = after_first.trim();
+    let (win, body) = if let Some((second, rest)) = after_first.split_once(' ') {
+        if let Some(w) = normalize_window(second) {
+            (w, rest.trim())
+        } else {
+            ("7D", after_first)
+        }
+    } else {
+        ("7D", after_first)
+    };
+    if body.is_empty() {
+        (String::new(), input.trim().to_string())
+    } else {
+        (format!("{acct}:{win}"), body.to_string())
+    }
+}
+
+/// Human-friendly short label for a target tag (`"CL:5H"` -> `"CL 5H"`).
+pub fn format_target_tag(tag: &str) -> String {
+    tag.replace(':', " ")
+}
+
 impl RemindersState {
     pub fn load(dir: &Path) -> Self {
         let mut items = Vec::new();
         let mut max_id = 0u64;
         if let Ok(body) = std::fs::read_to_string(dir.join(REMINDERS_FILE)) {
             for line in body.lines() {
-                let f5: Vec<&str> = line.splitn(5, '\t').collect();
-                let (id_s, due_s, done_s, kind_s, text_raw) = if f5.len() == 5
-                    && matches!(f5[3], "rem" | "todo" | "note")
+                let f6: Vec<&str> = line.splitn(6, '\t').collect();
+                let (id_s, due_s, done_s, kind_s, target_s, text_raw) = if f6.len() == 6
+                    && matches!(f6[3], "rem" | "todo" | "note")
                 {
-                    (f5[0], f5[1], f5[2], f5[3], f5[4])
+                    (f6[0], f6[1], f6[2], f6[3], f6[4], f6[5])
                 } else {
-                    // Backward-compatible 4-column rows: `id\tdue_at\tdone\ttext`.
-                    let f4: Vec<&str> = line.splitn(4, '\t').collect();
-                    if f4.len() < 4 {
-                        continue;
+                    let f5: Vec<&str> = line.splitn(5, '\t').collect();
+                    if f5.len() == 5 && matches!(f5[3], "rem" | "todo" | "note") {
+                        (f5[0], f5[1], f5[2], f5[3], "", f5[4])
+                    } else {
+                        // Backward-compatible 4-column rows: `id\tdue_at\tdone\ttext`.
+                        let f4: Vec<&str> = line.splitn(4, '\t').collect();
+                        if f4.len() < 4 {
+                            continue;
+                        }
+                        (f4[0], f4[1], f4[2], "", "", f4[3])
                     }
-                    (f4[0], f4[1], f4[2], "", f4[3])
                 };
                 let Ok(id) = id_s.parse::<u64>() else { continue };
                 let due_at = due_s.parse::<i64>().unwrap_or(0);
                 let done = done_s == "1";
                 let kind = EntryKind::from_tag(kind_s, due_at);
+                let target = target_s.trim().to_ascii_uppercase();
                 let text = text_raw.trim().to_string();
                 if text.is_empty() {
                     continue;
@@ -93,6 +160,7 @@ impl RemindersState {
                     due_at,
                     done,
                     kind,
+                    target,
                     text,
                 });
                 if items.len() >= MAX_REMINDERS {
@@ -114,11 +182,12 @@ impl RemindersState {
             .iter()
             .map(|r| {
                 format!(
-                    "{}\t{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\t{}\n",
                     r.id,
                     r.due_at,
                     if r.done { "1" } else { "0" },
                     r.kind.as_str(),
+                    r.target.replace(['\t', '\n', '\r'], ""),
                     r.text.replace(['\t', '\n', '\r'], " ")
                 )
             })
@@ -126,27 +195,32 @@ impl RemindersState {
         let _ = atomic_write(&dir.join(REMINDERS_FILE), body.as_bytes());
     }
 
-    /// Adds an item of the given kind. Only `Reminder` parses a leading `15m`/`14:30` time token.
+    /// Adds an item of the given kind. Parses optional leading quota tag (`CL 5h`, `CX 7d`, `A1 7d`).
     pub fn add_typed(&mut self, kind: EntryKind, input: &str, offset_secs: i64) -> Option<ReminderItem> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return None;
         }
         let now = now_secs();
-        let (due_at, text) = if kind == EntryKind::Reminder {
-            if let Some((tok, rest)) = trimmed.split_once(' ') {
+        let (target, body) = if kind == EntryKind::Note {
+            (String::new(), trimmed.to_string())
+        } else {
+            parse_quota_target(trimmed)
+        };
+        let (due_at, text) = if kind == EntryKind::Reminder && target.is_empty() {
+            if let Some((tok, rest)) = body.split_once(' ') {
                 if let Some(secs) = parse_duration_secs(tok) {
                     (now + secs as i64, rest.trim().to_string())
                 } else if let Some(ts) = parse_hhmm_next(tok, now, offset_secs) {
                     (ts, rest.trim().to_string())
                 } else {
-                    (0, trimmed.to_string())
+                    (0, body)
                 }
             } else {
-                (0, trimmed.to_string())
+                (0, body)
             }
         } else {
-            (0, trimmed.to_string())
+            (0, body)
         };
         if text.is_empty() {
             return None;
@@ -156,6 +230,7 @@ impl RemindersState {
             due_at,
             done: false,
             kind,
+            target,
             text,
         };
         self.next_id += 1;
@@ -216,6 +291,14 @@ impl RemindersState {
             .count()
     }
 
+    pub fn tasks_for_target(&self, short: &str, weekly: bool) -> Vec<&ReminderItem> {
+        let want = format!("{}:{}", short.to_ascii_uppercase(), if weekly { "7D" } else { "5H" });
+        self.items
+            .iter()
+            .filter(|r| !r.done && r.target.eq_ignore_ascii_case(&want))
+            .collect()
+    }
+
     /// Nearest undone reminder or to-do (plain notes stay on the Tasks tab only).
     pub fn top_active(&self) -> Option<&ReminderItem> {
         self.items
@@ -249,11 +332,12 @@ impl RemindersState {
     fn sort(&mut self) {
         self.items.sort_by_key(|r| {
             let group = match (r.done, r.kind) {
-                (false, EntryKind::Reminder) if r.due_at > 0 => 0,
-                (false, EntryKind::Reminder) => 1,
-                (false, EntryKind::Todo) => 2,
-                (false, EntryKind::Note) => 3,
-                (true, _) => 4,
+                (false, _) if !r.target.is_empty() => 0,
+                (false, EntryKind::Reminder) if r.due_at > 0 => 1,
+                (false, EntryKind::Reminder) => 2,
+                (false, EntryKind::Todo) => 3,
+                (false, EntryKind::Note) => 4,
+                (true, _) => 5,
             };
             (group, if r.due_at > 0 { r.due_at } else { i64::MAX }, r.id)
         });
@@ -264,6 +348,9 @@ pub fn format_reminder_line(r: &ReminderItem, use_24h: bool, offset_secs: i64) -
     let now = now_secs();
     if r.done {
         return (format!("Done · {}", r.text), false);
+    }
+    if !r.target.is_empty() {
+        return (format!("{} · {}", format_target_tag(&r.target), r.text), false);
     }
     if r.due_at <= 0 {
         return (r.text.clone(), false);
