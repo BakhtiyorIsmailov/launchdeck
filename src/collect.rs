@@ -390,7 +390,7 @@ fn run_capture(mut cmd: Command, timeout: Duration) -> Result<(String, String), 
     Ok((out.join().unwrap_or_default(), err.join().unwrap_or_default()))
 }
 
-/// `Dec 25, 10pm` or `12:30am`, local to `offset` seconds east of UTC.
+/// `Dec 25, 10pm`, `Jan 1, 2027, 10pm`, or `12:30am`, local to `offset` seconds east of UTC.
 fn parse_claude_reset(s: &str, offset: i64, now: i64) -> Option<i64> {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let s = s.trim().replace(" at ", ", ");
@@ -413,15 +413,24 @@ fn parse_claude_reset(s: &str, offset: i64, now: i64) -> Option<i64> {
     let today = local.div_euclid(DAY);
     let wall = match date {
         Some(d) => {
-            let (mon, day) = d.split_once(' ')?;
+            // Handles both `"Dec 25"` and year-qualified `"Jan 1, 2027"`.
+            let (md, explicit_year) = match d.split_once(", ") {
+                Some((left, y)) => (left.trim(), y.trim().parse::<i64>().ok()),
+                None => (d.trim(), None),
+            };
+            let (mon, day) = md.split_once(' ')?;
             let month = MONTHS.iter().position(|x| mon.starts_with(x))? as i64 + 1;
-            let day: i64 = day.parse().ok()?;
-            let year = civil_from_days(today).0;
-            let at = days_from_civil(year, month, day) * DAY + secs;
-            if at + 180 * DAY < local {
-                days_from_civil(year + 1, month, day) * DAY + secs
+            let day: i64 = day.trim_end_matches(',').parse().ok()?;
+            if let Some(year) = explicit_year {
+                days_from_civil(year, month, day) * DAY + secs
             } else {
-                at
+                let year = civil_from_days(today).0;
+                let at = days_from_civil(year, month, day) * DAY + secs;
+                if at + 180 * DAY < local {
+                    days_from_civil(year + 1, month, day) * DAY + secs
+                } else {
+                    at
+                }
             }
         }
         None => {
