@@ -136,7 +136,8 @@ pub fn sync_reminder_timer() {
 }
 
 /// Nearest upcoming unfired renewal threshold across all active 5H/7D windows.
-/// Tagged tasks always fire (`5H`: 60m/15m, `7D`: 24h/6h/1h); untagged windows fire only when `>= 25%` left.
+/// Weekly (`7D`): alerts at 2d, 1d, 6h, 1h before reset when tagged or `>= 5%` left (utilize before reset).
+/// Hourly (`5H`): alerts at 60m, 15m before reset when tagged or low (`< 30%` left).
 fn next_renewal_timer_ms(rt: &Runtime) -> Option<u32> {
     if !rt.state.config.general.quota_renew_alerts {
         return None;
@@ -152,12 +153,12 @@ fn next_renewal_timer_ms(rt: &Runtime) -> Option<u32> {
             }
             let has_tasks = !rt.state.reminders.tasks_for_target(&short, weekly).is_empty();
             let worth_nudge = has_tasks
-                || (weekly && left >= 25.0)
-                || (!weekly && left >= 25.0 && left < 99.9);
+                || (weekly && left >= 5.0)
+                || (!weekly && left < 30.0);
             if !worth_nudge {
                 continue;
             }
-            let thresholds: &[i64] = if weekly { &[86_400, 21_600, 3_600] } else { &[3_600, 900] };
+            let thresholds: &[i64] = if weekly { &[172_800, 86_400, 21_600, 3_600] } else { &[3_600, 900] };
             for &th in thresholds {
                 if fired.contains(&(short.clone(), weekly, reset_at, th)) {
                     continue;
@@ -793,12 +794,12 @@ pub unsafe extern "system" fn edge_wnd_proc(
                                 }
                                 let tasks = rt.state.reminders.tasks_for_target(&short, weekly);
                                 let worth = !tasks.is_empty()
-                                    || (weekly && left >= 25.0)
-                                    || (!weekly && left >= 25.0 && left < 99.9);
+                                    || (weekly && left >= 5.0)
+                                    || (!weekly && left < 30.0);
                                 if !worth {
                                     continue;
                                 }
-                                let thresholds: &[i64] = if weekly { &[86_400, 21_600, 3_600] } else { &[3_600, 900] };
+                                let thresholds: &[i64] = if weekly { &[172_800, 86_400, 21_600, 3_600] } else { &[3_600, 900] };
                                 for &th in thresholds {
                                     let key = (short.clone(), weekly, reset_at, th);
                                     if fired.contains(&key) {

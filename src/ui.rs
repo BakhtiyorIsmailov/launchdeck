@@ -573,6 +573,57 @@ impl AppState {
         let now = crate::usage::unix_now();
         let mut items = Vec::new();
 
+        // Weekly renewal pacing overview (soonest-to-reset first) + any low hourly (< 30%) window.
+        if let Some(snap) = self.usage.as_ref().filter(|s| s.online) {
+            let mut cands: Vec<_> = crate::usage::quota_renew_candidates(snap)
+                .into_iter()
+                .filter(|&(_, weekly, left, reset_at)| {
+                    reset_at > now && ((weekly && left >= 1.0) || (!weekly && left < 30.0))
+                })
+                .collect();
+            cands.sort_by_key(|c| (c.1, c.3)); // low 5H (<30%) first, then soonest 7D resets
+            for (short, weekly, left, reset_at) in cands {
+                let secs_left = (reset_at - now).max(60);
+                let wait = crate::usage::time_until_short_at(reset_at, now).unwrap_or_else(|| "now".into());
+                let pct = crate::usage::fmt_pct(left);
+                let win = if weekly { "7D" } else { "5H" };
+                let task_cnt = self.reminders.tasks_for_target(&short, weekly).len();
+                let (accent, urgent, sub) = if weekly {
+                    let days_left = secs_left as f64 / 86_400.0;
+                    let pace = if days_left >= 0.5 {
+                        format!("~{} / day to use", crate::usage::fmt_pct((left / days_left).min(100.0)))
+                    } else {
+                        "Use before reset today".to_string()
+                    };
+                    let tnote = if task_cnt > 0 { format!(" · {task_cnt} task") } else { " · Click to add task".into() };
+                    let urgent = secs_left <= 172_800 && left >= 10.0;
+                    let col = if secs_left <= 86_400 && left >= 15.0 {
+                        "#F59E0B"
+                    } else if secs_left <= 172_800 && left >= 10.0 {
+                        "#38BDF8"
+                    } else {
+                        "#22C55E"
+                    };
+                    (col, urgent, format!("{pace}{tnote}"))
+                } else {
+                    (
+                        if left < 15.0 { "#EF4444" } else { "#F59E0B" },
+                        true,
+                        format!("Low hourly limit · Renews in {wait} · Click to add task"),
+                    )
+                };
+                items.push(task_card(
+                    format!("{short} {win} · {wait} · {pct} left"),
+                    sub,
+                    format!("action:rem:prompt:todo {short} {} ", if weekly { "7d" } else { "5h" }),
+                    &short,
+                    accent,
+                    urgent,
+                    "Renewal Plan (7D & Low 5H)",
+                ));
+            }
+        }
+
         for r in self.reminders.items.iter().filter(|r| !r.target.is_empty()) {
             let live = self
                 .usage
@@ -753,7 +804,7 @@ impl AppState {
             m => format!("{}h", m / 60),
         };
         push("Task Remind Cycle", format!("Every {cyc_lbl} · Click to cycle"), "task_remind_mins", &cyc_lbl, acc(g.task_remind_mins > 0), "Island & Widgets");
-        push("Renewal Alerts", format!("Status: {} · Warn before 5H/7D reset", onoff(g.quota_renew_alerts)), "quota_renew_alerts", onoff(g.quota_renew_alerts), acc(g.quota_renew_alerts), "Island & Widgets");
+        push("Renewal Alerts", format!("Status: {} · 7D 2d/1d/6h/1h · 5H <30%", onoff(g.quota_renew_alerts)), "quota_renew_alerts", onoff(g.quota_renew_alerts), acc(g.quota_renew_alerts), "Island & Widgets");
         push("AI Limit LEDs", format!("Status: {} · Quotas in Island", onoff(g.show_island_limits)), "show_island_limits", onoff(g.show_island_limits), acc(g.show_island_limits), "Island & Widgets");
         push("Today's Sessions", format!("Status: {} · Sessions tab & search", onoff(g.show_today_sessions)), "show_today_sessions", onoff(g.show_today_sessions), acc(g.show_today_sessions), "Island & Widgets");
         push("AI Done Alerts", format!("Status: {} · Notify when chats finish", onoff(g.notify_on_finish)), "notify_on_finish", onoff(g.notify_on_finish), acc(g.notify_on_finish), "Island & Widgets");

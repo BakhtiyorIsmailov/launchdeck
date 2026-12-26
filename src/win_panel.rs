@@ -752,7 +752,8 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 rt.state.usage_loading = false;
                 if let Some(s) = snap {
                     rt.state.usage = Some(s);
-                    rt.state.recompute_layout();
+                    rt.state.rebuild_pages();
+                    rt.state.rebuild_displayed();
                     return Some((
                         rt.state.panel_visible,
                         rt.state.config.general.edge_button == EdgePosition::Island,
