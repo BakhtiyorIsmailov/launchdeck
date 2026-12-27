@@ -1,7 +1,7 @@
 use crate::catalog::scan_all_apps;
 use crate::clipboard::ClipboardState;
 use crate::commands::{eval_math, format_math, list_processes, parse_duration_secs};
-use crate::config::{item_exists, Config, EdgePosition, ItemConfig, ItemKind};
+use crate::config::{item_exists, item_key, Config, EdgePosition, ItemConfig, ItemKind};
 use crate::media::MediaInfo;
 use crate::news::NewsData;
 use crate::reminders::{format_reminder_line, EntryKind, RemindersState};
@@ -94,6 +94,19 @@ pub enum HitTarget {
 }
 
 #[derive(Clone, Debug)]
+pub struct DragTile {
+    pub item_idx: usize,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub active: bool,
+    pub target_card: Option<usize>,
+    pub target_after: bool,
+    pub target_nav: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SectionLayout {
     pub title: String,
     pub y: f32,
@@ -156,6 +169,7 @@ pub struct AppState {
     pub hover: HitTarget,
     pub selected_card: Option<usize>,
     pub pressed: HitTarget,
+    pub drag_tile: Option<DragTile>,
     pub layout: PanelLayout,
     pub panel_visible: bool,
     pub last_panel_hide: Option<Instant>,
@@ -351,6 +365,7 @@ impl AppState {
             hover: HitTarget::None,
             selected_card: None,
             pressed: HitTarget::None,
+            drag_tile: None,
             layout: PanelLayout::default(),
             panel_visible: false,
             last_panel_hide: None,
@@ -412,6 +427,7 @@ impl AppState {
         self.scroll_y = 0.0;
         self.hover = HitTarget::None;
         self.pressed = HitTarget::None;
+        self.drag_tile = None;
         self.rebuild_displayed();
     }
 
@@ -431,11 +447,26 @@ impl AppState {
             }
         }
 
+        if !self.config.pinned_order.is_empty() {
+            pinned_items.sort_by_key(|it| {
+                let k = item_key(it);
+                self.config
+                    .pinned_order
+                    .iter()
+                    .position(|ok| ok.eq_ignore_ascii_case(&k))
+                    .unwrap_or(usize::MAX)
+            });
+            // Unified grid when manually ordered so moving any tile never splits section headers.
+            for it in &mut pinned_items {
+                it.section.clear();
+            }
+        }
+
         let has_projects = self.config.pages.iter().any(|p| p.id == "projects");
         pages.push(VirtualPage {
             id: "__pinned__".to_string(),
             title: "Pinned".to_string(),
-            subtitle: "Quick-access favorites · Right-click any tile to pin or unpin".to_string(),
+            subtitle: "Drag tiles to reorder or drop onto a page · Right-click to move or unpin".to_string(),
             icon: "star".to_string(),
             accent: "#F59E0B".to_string(),
             items: pinned_items,
@@ -1673,8 +1704,355 @@ impl AppState {
             self.active_page = idx;
             self.search_query.clear();
             self.hover = HitTarget::None;
+            self.drag_tile = None;
             self.rebuild_displayed();
         }
+    }
+
+    pub fn active_page_id(&self) -> &str {
+        self.pages
+            .get(self.active_page)
+            .map(|p| p.id.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn active_config_page_index(&self) -> Option<usize> {
+        if !self.search_query.trim().is_empty() {
+            return None;
+        }
+        let id = self.active_page_id();
+        if id.starts_with("__") {
+            return None;
+        }
+        self.config.pages.iter().position(|p| p.id == id)
+    }
+
+    pub fn is_page_reorderable(&self) -> bool {
+        if !self.search_query.trim().is_empty() {
+            return false;
+        }
+        let id = self.active_page_id();
+        id == "__pinned__" || (!id.is_empty() && !id.starts_with("__"))
+    }
+
+    pub fn can_drag_item(&self, item_idx: usize) -> bool {
+        self.is_page_reorderable()
+            && self
+                .displayed_items
+                .get(item_idx)
+                .is_some_and(|it| !it.target.starts_with("action:"))
+    }
+
+    pub fn item_home_page_id(&self, item: &ItemConfig) -> Option<String> {
+        let key = item_key(item);
+        self.config
+            .pages
+            .iter()
+            .find(|p| p.items.iter().any(|it| item_key(it) == key))
+            .map(|p| p.id.clone())
+    }
+
+    pub fn active_page_sections(&self) -> Vec<String> {
+        let Some(pi) = self.active_config_page_index() else {
+            return Vec::new();
+        };
+        let mut secs: Vec<String> = Vec::new();
+        for it in &self.config.pages[pi].items {
+            let s = it.section.trim();
+            if !s.is_empty() && !secs.iter().any(|x| x == s) {
+                secs.push(s.to_string());
+            }
+        }
+        if secs.len() >= 2 { secs } else { Vec::new() }
+    }
+
+    fn is_valid_nav_drop(&self, src_item: &ItemConfig, target_page_idx: usize) -> bool {
+        let Some(target_page) = self.pages.get(target_page_idx) else {
+            return false;
+        };
+        let tid = target_page.id.as_str();
+        let active_id = self.active_page_id();
+        if tid == active_id {
+            return false;
+        }
+        if tid == "__pinned__" {
+            return !src_item.pinned;
+        }
+        if tid.starts_with("__") {
+            return false;
+        }
+        self.item_home_page_id(src_item).as_deref() != Some(tid)
+    }
+
+    pub fn update_drag(&mut self, lx: f32, ly: f32) -> bool {
+        let Some(mut d) = self.drag_tile.take() else {
+            return false;
+        };
+        d.cur_x = lx;
+        d.cur_y = ly;
+        if !d.active {
+            let dx = lx - d.start_x;
+            let dy = ly - d.start_y;
+            if dx * dx + dy * dy < 36.0 {
+                self.drag_tile = Some(d);
+                return false;
+            }
+            d.active = true;
+        }
+        let Some(src_item) = self.displayed_items.get(d.item_idx).cloned() else {
+            return true;
+        };
+
+        d.target_nav = None;
+        d.target_card = None;
+
+        // Sidebar drop: move onto a user page or pin onto Pinned.
+        if self.layout.sidebar_rect.contains(lx, ly) {
+            let sbr = self.layout.sidebar_rect;
+            if self.layout.sidebar_max_scroll > 0.0 {
+                if ly < sbr.y + 24.0 {
+                    self.sidebar_scroll_y = (self.sidebar_scroll_y - 10.0).max(0.0);
+                } else if ly > sbr.bottom() - 24.0 {
+                    self.sidebar_scroll_y =
+                        (self.sidebar_scroll_y + 10.0).min(self.layout.sidebar_max_scroll);
+                }
+            }
+            let sy = ly + self.sidebar_scroll_y;
+            for nav in &self.layout.nav_items {
+                if lx >= nav.rect.x
+                    && lx <= nav.rect.right()
+                    && sy >= nav.rect.y
+                    && sy <= nav.rect.bottom()
+                {
+                    if self.is_valid_nav_drop(&src_item, nav.page_idx) {
+                        d.target_nav = Some(nav.page_idx);
+                    }
+                    break;
+                }
+            }
+            self.drag_tile = Some(d);
+            return true;
+        }
+
+        // Content drop: reorder before/after the nearest card.
+        let cr = self.layout.content_rect;
+        if cr.contains(lx, ly) && !self.layout.cards.is_empty() {
+            if self.layout.max_scroll > 0.0 {
+                if ly < cr.y + 28.0 {
+                    self.scroll_y = (self.scroll_y - 14.0).max(0.0);
+                } else if ly > cr.bottom() - 28.0 {
+                    self.scroll_y = (self.scroll_y + 14.0).min(self.layout.max_scroll);
+                }
+            }
+            let cy = ly - cr.y + self.scroll_y;
+            let mut best: Option<(usize, bool, f32)> = None;
+            for cl in &self.layout.cards {
+                if lx >= cl.rect.x
+                    && lx <= cl.rect.right()
+                    && cy >= cl.rect.y
+                    && cy <= cl.rect.bottom()
+                {
+                    best = Some((cl.item_idx, lx > cl.rect.x + cl.rect.w * 0.5, 0.0));
+                    break;
+                }
+                let cx = cl.rect.x + cl.rect.w * 0.5;
+                let rcy = cl.rect.y + cl.rect.h * 0.5;
+                let dx = lx - cx;
+                let dy = cy - rcy;
+                // Weight vertical distance stronger so snapping prefers the cursor's row.
+                let dist = dx * dx + dy * dy * 4.0;
+                if best.is_none_or(|(_, _, bd)| dist < bd) {
+                    best = Some((cl.item_idx, lx > cx, dist));
+                }
+            }
+            if let Some((idx, after, _)) = best {
+                if idx != d.item_idx {
+                    d.target_card = Some(idx);
+                    d.target_after = after;
+                }
+            }
+        }
+        self.drag_tile = Some(d);
+        true
+    }
+
+    fn find_config_item_pos(
+        page_items: &[ItemConfig],
+        displayed_items: &[ItemConfig],
+        displayed_idx: usize,
+        hide_missing: bool,
+    ) -> Option<usize> {
+        let target = displayed_items.get(displayed_idx)?;
+        if !hide_missing && page_items.len() == displayed_items.len() {
+            return Some(displayed_idx);
+        }
+        let key = item_key(target);
+        page_items.iter().position(|it| item_key(it) == key)
+    }
+
+    pub fn reorder_displayed(&mut self, src_idx: usize, dst_idx: usize, after: bool) -> bool {
+        if !self.is_page_reorderable()
+            || src_idx == dst_idx
+            || src_idx >= self.displayed_items.len()
+            || dst_idx >= self.displayed_items.len()
+        {
+            return false;
+        }
+        if self.active_page_id() == "__pinned__" {
+            let mut order: Vec<String> = self.displayed_items.iter().map(item_key).collect();
+            let moved = order.remove(src_idx);
+            let mut ins = dst_idx + usize::from(after);
+            if src_idx < ins {
+                ins = ins.saturating_sub(1);
+            }
+            ins = ins.min(order.len());
+            order.insert(ins, moved);
+            self.config.pinned_order = order;
+            self.rebuild_pages();
+            self.rebuild_displayed();
+            return true;
+        }
+        let Some(pi) = self.active_config_page_index() else {
+            return false;
+        };
+        let hide_missing = self.config.general.hide_missing;
+        let Some(src_pos) = Self::find_config_item_pos(
+            &self.config.pages[pi].items,
+            &self.displayed_items,
+            src_idx,
+            hide_missing,
+        ) else {
+            return false;
+        };
+        let Some(dst_pos) = Self::find_config_item_pos(
+            &self.config.pages[pi].items,
+            &self.displayed_items,
+            dst_idx,
+            hide_missing,
+        ) else {
+            return false;
+        };
+        if src_pos == dst_pos {
+            return false;
+        }
+        let dst_section = self.config.pages[pi].items[dst_pos].section.clone();
+        let mut moved = self.config.pages[pi].items.remove(src_pos);
+        moved.section = dst_section;
+        let mut ins = dst_pos + usize::from(after);
+        if src_pos < ins {
+            ins = ins.saturating_sub(1);
+        }
+        ins = ins.min(self.config.pages[pi].items.len());
+        self.config.pages[pi].items.insert(ins, moved);
+        self.rebuild_pages();
+        self.rebuild_displayed();
+        true
+    }
+
+    pub fn move_item_step(&mut self, item_idx: usize, delta: isize) -> bool {
+        let len = self.displayed_items.len() as isize;
+        let dst = item_idx as isize + delta;
+        if dst < 0 || dst >= len {
+            return false;
+        }
+        self.reorder_displayed(item_idx, dst as usize, delta > 0)
+    }
+
+    pub fn move_item_to_section(&mut self, item_idx: usize, section: &str) -> bool {
+        let Some(pi) = self.active_config_page_index() else {
+            return false;
+        };
+        let hide_missing = self.config.general.hide_missing;
+        let Some(src_pos) = Self::find_config_item_pos(
+            &self.config.pages[pi].items,
+            &self.displayed_items,
+            item_idx,
+            hide_missing,
+        ) else {
+            return false;
+        };
+        if self.config.pages[pi].items[src_pos].section.trim() == section.trim() {
+            return false;
+        }
+        let mut moved = self.config.pages[pi].items.remove(src_pos);
+        moved.section = section.to_string();
+        let ins = self.config.pages[pi]
+            .items
+            .iter()
+            .rposition(|it| it.section.trim() == section.trim())
+            .map(|p| p + 1)
+            .unwrap_or(self.config.pages[pi].items.len());
+        self.config.pages[pi].items.insert(ins, moved);
+        self.rebuild_pages();
+        self.rebuild_displayed();
+        true
+    }
+
+    pub fn move_item_to_page(&mut self, item: &ItemConfig, target_page_id: &str) -> bool {
+        if item.target.starts_with("action:") {
+            return false;
+        }
+        if target_page_id == "__pinned__" {
+            if !item.pinned {
+                self.toggle_pin(item);
+                return true;
+            }
+            return false;
+        }
+        let Some(dst_pi) = self.config.pages.iter().position(|p| p.id == target_page_id) else {
+            return false;
+        };
+        let key = item_key(item);
+        let mut removed: Option<ItemConfig> = None;
+        for (pi, page) in self.config.pages.iter_mut().enumerate() {
+            if let Some(pos) = page.items.iter().position(|it| item_key(it) == key) {
+                if pi == dst_pi {
+                    return false;
+                }
+                removed = Some(page.items.remove(pos));
+                break;
+            }
+        }
+        if removed.is_none() {
+            if let Some(pos) = self
+                .config
+                .pinned_extras
+                .iter()
+                .position(|it| item_key(it) == key)
+            {
+                let mut ex = self.config.pinned_extras.remove(pos);
+                ex.pinned = true;
+                removed = Some(ex);
+            }
+        }
+        let mut moved = removed.unwrap_or_else(|| {
+            let mut copy = item.clone();
+            copy.pinned = false;
+            copy
+        });
+        let dst_section = self.config.pages[dst_pi]
+            .items
+            .iter()
+            .rev()
+            .map(|it| it.section.trim())
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.pages[dst_pi].title.clone());
+        moved.section = dst_section;
+        self.config.pages[dst_pi].items.push(moved);
+        self.rebuild_pages();
+        self.rebuild_displayed();
+        true
+    }
+
+    pub fn reset_pinned_order(&mut self) -> bool {
+        if self.config.pinned_order.is_empty() {
+            return false;
+        }
+        self.config.pinned_order.clear();
+        self.rebuild_pages();
+        self.rebuild_displayed();
+        true
     }
 
     pub fn toggle_pin(&mut self, item: &ItemConfig) -> bool {
@@ -1708,6 +2086,12 @@ impl AppState {
                 self.config.pinned_extras.push(copy);
                 now_pinned = true;
             }
+        }
+        if !now_pinned {
+            let key = item_key(item);
+            self.config
+                .pinned_order
+                .retain(|k| !k.eq_ignore_ascii_case(&key));
         }
         self.rebuild_pages();
         self.rebuild_displayed();

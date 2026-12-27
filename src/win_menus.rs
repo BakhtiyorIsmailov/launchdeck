@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, PostQuitMessage,
-    SetForegroundWindow, TrackPopupMenu, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    SetForegroundWindow, TrackPopupMenu, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
 
@@ -65,6 +65,11 @@ const CMD_TILE_LOC: u32 = 2004;
 const CMD_TILE_COPY: u32 = 2005;
 const CMD_TILE_REMOVE: u32 = 2006;
 const CMD_TILE_CLEAR: u32 = 2007;
+const CMD_TILE_MOVE_LEFT: u32 = 2008;
+const CMD_TILE_MOVE_RIGHT: u32 = 2009;
+const CMD_TILE_RESET_PIN_ORDER: u32 = 2010;
+const CMD_TILE_MOVE_PAGE_BASE: u32 = 2100;
+const CMD_TILE_MOVE_SEC_BASE: u32 = 2200;
 
 fn toggle_autostart_safe() {
     let target = !is_autostart_enabled();
@@ -582,12 +587,43 @@ pub fn show_usage_context_menu(hwnd: HWND, usage_idx: usize) {
 }
 
 pub fn show_tile_context_menu(hwnd: HWND, item_idx: usize) {
-    let Some(item) = RT.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let rt = guard.as_mut()?;
-        rt.state.menu_open = true;
-        rt.state.displayed_items.get(item_idx).cloned()
-    }) else {
+    let Some((item, reorderable, displayed_len, on_pinned, has_pin_order, page_targets, home_page_id, sections)) =
+        RT.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let rt = guard.as_mut()?;
+            rt.state.menu_open = true;
+            let item = rt.state.displayed_items.get(item_idx)?.clone();
+            let reorderable = rt.state.is_page_reorderable();
+            let displayed_len = rt.state.displayed_items.len();
+            let on_pinned = rt.state.active_page_id() == "__pinned__" && rt.state.search_query.trim().is_empty();
+            let has_pin_order = !rt.state.config.pinned_order.is_empty();
+            let page_targets: Vec<(String, String)> = rt
+                .state
+                .config
+                .pages
+                .iter()
+                .take(64)
+                .map(|p| (p.id.clone(), p.title.clone()))
+                .collect();
+            let home_page_id = rt.state.item_home_page_id(&item);
+            let sections: Vec<String> = rt
+                .state
+                .active_page_sections()
+                .into_iter()
+                .take(64)
+                .collect();
+            Some((
+                item,
+                reorderable,
+                displayed_len,
+                on_pinned,
+                has_pin_order,
+                page_targets,
+                home_page_id,
+                sections,
+            ))
+        })
+    else {
         return;
     };
 
@@ -636,6 +672,72 @@ pub fn show_tile_context_menu(hwnd: HWND, item_idx: usize) {
                 CMD_TILE_PIN as usize,
                 if item.pinned { w!("Unpin from Pinned") } else { w!("Pin to Pinned") },
             );
+            if reorderable || !page_targets.is_empty() || !sections.is_empty() || (on_pinned && has_pin_order) {
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            if reorderable {
+                let _ = AppendMenuW(
+                    hmenu,
+                    if item_idx > 0 { MF_STRING } else { MF_STRING | MF_GRAYED },
+                    CMD_TILE_MOVE_LEFT as usize,
+                    w!("Move Earlier (←)"),
+                );
+                let _ = AppendMenuW(
+                    hmenu,
+                    if item_idx + 1 < displayed_len { MF_STRING } else { MF_STRING | MF_GRAYED },
+                    CMD_TILE_MOVE_RIGHT as usize,
+                    w!("Move Later (→)"),
+                );
+            }
+            if !page_targets.is_empty() {
+                if let Ok(sub) = CreatePopupMenu() {
+                    for (pi, (pid, ptitle)) in page_targets.iter().enumerate() {
+                        let lbl = wide_null(ptitle);
+                        let is_home = home_page_id.as_deref() == Some(pid.as_str());
+                        let flags = if is_home {
+                            MF_STRING | MF_CHECKED | MF_GRAYED
+                        } else {
+                            MF_STRING
+                        };
+                        let _ = AppendMenuW(
+                            sub,
+                            flags,
+                            (CMD_TILE_MOVE_PAGE_BASE + pi as u32) as usize,
+                            PCWSTR(lbl.as_ptr()),
+                        );
+                    }
+                    let _ = AppendMenuW(hmenu, MF_POPUP, sub.0 as usize, w!("Move to Page"));
+                }
+            }
+            if sections.len() >= 2 {
+                if let Ok(sub) = CreatePopupMenu() {
+                    for (si, sec) in sections.iter().enumerate() {
+                        let lbl = wide_null(sec);
+                        let is_cur = item.section.trim() == sec.trim();
+                        let flags = if is_cur {
+                            MF_STRING | MF_CHECKED | MF_GRAYED
+                        } else {
+                            MF_STRING
+                        };
+                        let _ = AppendMenuW(
+                            sub,
+                            flags,
+                            (CMD_TILE_MOVE_SEC_BASE + si as u32) as usize,
+                            PCWSTR(lbl.as_ptr()),
+                        );
+                    }
+                    let _ = AppendMenuW(hmenu, MF_POPUP, sub.0 as usize, w!("Move to Section"));
+                }
+            }
+            if on_pinned && has_pin_order {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    CMD_TILE_RESET_PIN_ORDER as usize,
+                    w!("Reset Pinned Order"),
+                );
+            }
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TILE_ADMIN as usize, w!("Run as Administrator"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TILE_LOC as usize, w!("Open File Location"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TILE_COPY as usize, w!("Copy Launch Command"));
@@ -770,6 +872,44 @@ pub fn show_tile_context_menu(hwnd: HWND, item_idx: usize) {
         return;
     }
 
+    if cmd >= CMD_TILE_MOVE_PAGE_BASE && cmd < CMD_TILE_MOVE_PAGE_BASE + 64 {
+        if let Some((pid, _)) = page_targets.get((cmd - CMD_TILE_MOVE_PAGE_BASE) as usize) {
+            RT.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if rt.state.move_item_to_page(&item, pid) {
+                        match save_config(&rt.state.config_path, &rt.state.config) {
+                            Ok(()) => rt.state.status_error = None,
+                            Err(e) => rt.state.status_error = Some(e),
+                        }
+                    }
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        return;
+    }
+
+    if cmd >= CMD_TILE_MOVE_SEC_BASE && cmd < CMD_TILE_MOVE_SEC_BASE + 64 {
+        if let Some(sec) = sections.get((cmd - CMD_TILE_MOVE_SEC_BASE) as usize) {
+            RT.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if rt.state.move_item_to_section(item_idx, sec) {
+                        match save_config(&rt.state.config_path, &rt.state.config) {
+                            Ok(()) => rt.state.status_error = None,
+                            Err(e) => rt.state.status_error = Some(e),
+                        }
+                    }
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        return;
+    }
+
     match cmd {
         CMD_TILE_LAUNCH => launch_item_safe(&item),
         CMD_TILE_PIN => {
@@ -778,6 +918,37 @@ pub fn show_tile_context_menu(hwnd: HWND, item_idx: usize) {
                     rt.state.toggle_pin(&item);
                     if let Err(e) = save_config(&rt.state.config_path, &rt.state.config) {
                         rt.state.status_error = Some(e);
+                    }
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        CMD_TILE_MOVE_LEFT | CMD_TILE_MOVE_RIGHT => {
+            let delta = if cmd == CMD_TILE_MOVE_LEFT { -1 } else { 1 };
+            RT.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if rt.state.move_item_step(item_idx, delta) {
+                        match save_config(&rt.state.config_path, &rt.state.config) {
+                            Ok(()) => rt.state.status_error = None,
+                            Err(e) => rt.state.status_error = Some(e),
+                        }
+                    }
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        CMD_TILE_RESET_PIN_ORDER => {
+            RT.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if rt.state.reset_pinned_order() {
+                        match save_config(&rt.state.config_path, &rt.state.config) {
+                            Ok(()) => rt.state.status_error = None,
+                            Err(e) => rt.state.status_error = Some(e),
+                        }
                     }
                 }
             });

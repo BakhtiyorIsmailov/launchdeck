@@ -8,7 +8,7 @@ use crate::launcher::{
 use crate::media::{media_next, media_play_pause, media_prev};
 use crate::shelf::{extract_drop_paths, open_shelf_path};
 use crate::theme::{Theme, THEME_NAMES};
-use crate::ui::{FooterButton, HeaderButton, HitTarget};
+use crate::ui::{DragTile, FooterButton, HeaderButton, HitTarget};
 use crate::win_edge::{
     apply_edge_placement, compute_edge_placement, position_edge_safe, refresh_media_safe,
     start_pomo_timer_safe, stop_pomo_timer_safe, sync_clock_timer, sync_reminder_timer,
@@ -38,7 +38,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, GetCursorPos, LoadCursorW, PostQuitMessage, SetCursor,
     SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    IDC_SIZEALL, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
     WM_SETTINGCHANGE,
@@ -984,27 +984,53 @@ pub unsafe extern "system" fn panel_wnd_proc(
             let _ = TrackMouseEvent(&mut tme);
             let px = loword_i16(lparam.0) as f32;
             let py = hiword_i16(lparam.0) as f32;
-            let changed = RT.with(|c| {
+            enum MoveUpdate {
+                None,
+                Hover(HitTarget),
+                Dragging(bool),
+            }
+            let upd = RT.with(|c| {
                 let mut guard = c.borrow_mut();
                 let rt = guard.as_mut()?;
                 let scale = rt.state.dpi_scale.max(0.5);
-                let hit = rt.state.hit_test(px / scale, py / scale);
+                let lx = px / scale;
+                let ly = py / scale;
+                if rt.state.drag_tile.is_some() {
+                    let dirty = rt.state.update_drag(lx, ly);
+                    let active = rt.state.drag_tile.as_ref().is_some_and(|d| d.active);
+                    return if dirty {
+                        Some(MoveUpdate::Dragging(active))
+                    } else {
+                        Some(MoveUpdate::None)
+                    };
+                }
+                let hit = rt.state.hit_test(lx, ly);
                 if hit != rt.state.hover {
                     rt.state.hover = hit;
-                    Some(hit)
+                    Some(MoveUpdate::Hover(hit))
                 } else {
                     None
                 }
             });
-            if let Some(hit) = changed {
-                let cursor_id = match hit {
-                    HitTarget::None | HitTarget::SearchBox => IDC_ARROW,
-                    _ => IDC_HAND,
-                };
-                if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                    SetCursor(cur);
+            match upd {
+                Some(MoveUpdate::Dragging(active)) => {
+                    let cursor_id = if active { IDC_SIZEALL } else { IDC_HAND };
+                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                        SetCursor(cur);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
-                let _ = InvalidateRect(hwnd, None, false);
+                Some(MoveUpdate::Hover(hit)) => {
+                    let cursor_id = match hit {
+                        HitTarget::None | HitTarget::SearchBox => IDC_ARROW,
+                        _ => IDC_HAND,
+                    };
+                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                        SetCursor(cur);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -1012,11 +1038,15 @@ pub unsafe extern "system" fn panel_wnd_proc(
             let changed = RT.with(|c| {
                 let mut guard = c.borrow_mut();
                 let rt = guard.as_mut()?;
-                if rt.state.hover != HitTarget::None || rt.state.pressed != HitTarget::None {
+                if rt.state.hover != HitTarget::None
+                    || rt.state.pressed != HitTarget::None
+                    || rt.state.drag_tile.is_some()
+                {
                     if msg == WM_MOUSELEAVE_MSG {
                         rt.state.hover = HitTarget::None;
                     }
                     rt.state.pressed = HitTarget::None;
+                    rt.state.drag_tile = None;
                     Some(())
                 } else {
                     None
@@ -1033,7 +1063,24 @@ pub unsafe extern "system" fn panel_wnd_proc(
             RT.with(|c| {
                 if let Some(rt) = c.borrow_mut().as_mut() {
                     let scale = rt.state.dpi_scale.max(0.5);
-                    rt.state.pressed = rt.state.hit_test(px / scale, py / scale);
+                    let lx = px / scale;
+                    let ly = py / scale;
+                    let hit = rt.state.hit_test(lx, ly);
+                    rt.state.pressed = hit;
+                    rt.state.drag_tile = match hit {
+                        HitTarget::Card(idx) if rt.state.can_drag_item(idx) => Some(DragTile {
+                            item_idx: idx,
+                            start_x: lx,
+                            start_y: ly,
+                            cur_x: lx,
+                            cur_y: ly,
+                            active: false,
+                            target_card: None,
+                            target_after: false,
+                            target_nav: None,
+                        }),
+                        _ => None,
+                    };
                 }
             });
             let _ = SetCapture(hwnd);
@@ -1063,9 +1110,34 @@ pub unsafe extern "system" fn panel_wnd_proc(
                     return Action::None;
                 };
                 let scale = rt.state.dpi_scale.max(0.5);
-                let hit = rt.state.hit_test(px / scale, py / scale);
+                let lx = px / scale;
+                let ly = py / scale;
+                let drag = rt.state.drag_tile.take();
                 let was_pressed = rt.state.pressed;
                 rt.state.pressed = HitTarget::None;
+                if let Some(d) = drag {
+                    if d.active {
+                        let mut changed = false;
+                        if let Some(nav_idx) = d.target_nav {
+                            if let (Some(item), Some(page_id)) = (
+                                rt.state.displayed_items.get(d.item_idx).cloned(),
+                                rt.state.pages.get(nav_idx).map(|p| p.id.clone()),
+                            ) {
+                                changed = rt.state.move_item_to_page(&item, &page_id);
+                            }
+                        } else if let Some(dst_idx) = d.target_card {
+                            changed = rt.state.reorder_displayed(d.item_idx, dst_idx, d.target_after);
+                        }
+                        if changed {
+                            match save_config(&rt.state.config_path, &rt.state.config) {
+                                Ok(()) => rt.state.status_error = None,
+                                Err(e) => rt.state.status_error = Some(e),
+                            }
+                        }
+                        return Action::Repaint;
+                    }
+                }
+                let hit = rt.state.hit_test(lx, ly);
                 if hit != was_pressed {
                     return Action::Repaint;
                 }
@@ -1248,7 +1320,11 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 }
                 match vk {
                     x if x == VK_ESCAPE.0 => {
-                        if !rt.state.search_query.is_empty() {
+                        if rt.state.drag_tile.is_some() {
+                            rt.state.drag_tile = None;
+                            rt.state.pressed = HitTarget::None;
+                            KeyAction::Repaint
+                        } else if !rt.state.search_query.is_empty() {
                             rt.state.search_query.clear();
                             rt.state.rebuild_displayed();
                             KeyAction::Repaint

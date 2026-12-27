@@ -715,8 +715,12 @@ impl Renderer {
         missing: bool,
         page_accent: D2D1_COLOR_F,
     ) {
-        let is_hover = state.hover == HitTarget::Card(idx);
-        let is_pressed = state.pressed == HitTarget::Card(idx);
+        let is_drag_src = state
+            .drag_tile
+            .as_ref()
+            .is_some_and(|d| d.active && d.item_idx == idx);
+        let is_hover = !is_drag_src && state.hover == HitTarget::Card(idx);
+        let is_pressed = !is_drag_src && state.pressed == HitTarget::Card(idx);
         let is_selected = state.selected_card == Some(idx);
 
         let accent = if !item.accent.trim().is_empty() {
@@ -1355,9 +1359,16 @@ impl Renderer {
             let page = &state.pages[nav.page_idx];
             let active = !searching && state.active_page == nav.page_idx;
             let hovered = state.hover == HitTarget::Nav(nav.page_idx);
+            let is_drop_nav = state
+                .drag_tile
+                .as_ref()
+                .is_some_and(|d| d.active && d.target_nav == Some(nav.page_idx));
             let p_accent = parse_hex_color(&page.accent, theme.accent);
 
-            if active {
+            if is_drop_nav {
+                self.fill_round(nr, 8.0, with_alpha(p_accent, if theme.is_light { 0.22 } else { 0.28 }));
+                self.stroke_round(nr, 8.0, p_accent, 1.5);
+            } else if active {
                 self.fill_round(nr, 8.0, with_alpha(p_accent, if theme.is_light { 0.14 } else { 0.16 }));
                 self.fill_round(
                     RectF::new(nr.x + 2.0, nr.y + 7.0, 3.0, (nr.h - 14.0).max(8.0)),
@@ -1542,11 +1553,60 @@ impl Renderer {
                 let item = &state.displayed_items[cl.item_idx];
                 let missing = state.displayed_missing.get(cl.item_idx).copied().unwrap_or(false);
                 self.draw_card(state, &theme, item, draw_r, cl.item_idx, missing, card_accent);
+                if let Some(d) = &state.drag_tile {
+                    if d.active && d.item_idx == cl.item_idx {
+                        self.fill_round(draw_r, 9.0, with_alpha(theme.bg, 0.58));
+                        self.stroke_round(draw_r, 9.0, with_alpha(card_accent, 0.55), 1.2);
+                    } else if d.active && d.target_nav.is_none() && d.target_card == Some(cl.item_idx) {
+                        let bar_x = if d.target_after {
+                            draw_r.right() + 3.25
+                        } else {
+                            draw_r.x - 6.75
+                        };
+                        let bar = RectF::new(bar_x, draw_r.y + 4.0, 3.5, (draw_r.h - 8.0).max(16.0));
+                        self.fill_round(bar, 1.75, theme.accent);
+                    }
+                }
             }
         }
 
         unsafe {
             self.rt.PopAxisAlignedClip();
+        }
+
+        if let Some(d) = &state.drag_tile {
+            if d.active {
+                if let Some(item) = state.displayed_items.get(d.item_idx) {
+                    let accent = if !item.accent.trim().is_empty() {
+                        parse_hex_color(&item.accent, active_page_accent)
+                    } else {
+                        active_page_accent
+                    };
+                    let label = if let Some(ni) = d.target_nav {
+                        if let Some(tp) = state.pages.get(ni) {
+                            format!("{}  →  {}", item.name, tp.title)
+                        } else {
+                            item.name.clone()
+                        }
+                    } else {
+                        item.name.clone()
+                    };
+                    let pw = (label.chars().count() as f32 * 7.4 + 34.0).clamp(112.0, 260.0);
+                    let ph = 32.0;
+                    let gx = (d.cur_x + 12.0).clamp(6.0, (w - pw - 6.0).max(6.0));
+                    let gy = (d.cur_y - 16.0).clamp(6.0, (h - ph - 6.0).max(6.0));
+                    let pill = RectF::new(gx, gy, pw, ph);
+                    self.fill_round(pill, 9.0, with_alpha(theme.card_hover, 0.96));
+                    self.stroke_round(pill, 9.0, accent, 1.4);
+                    self.fill_round(RectF::new(gx + 10.0, gy + 11.0, 10.0, 10.0), 5.0, accent);
+                    self.draw_text(
+                        &label,
+                        &self.fmt_nav,
+                        RectF::new(gx + 26.0, gy, pw - 34.0, ph),
+                        theme.text_primary,
+                    );
+                }
+            }
         }
 
         if state.layout.max_scroll > 1.0 {

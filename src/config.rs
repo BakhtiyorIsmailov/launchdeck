@@ -24,6 +24,14 @@ pub struct Config {
     /// Items pinned from auto-scanned All Apps (stored cleanly without mutating user pages).
     #[serde(default)]
     pub pinned_extras: Vec<ItemConfig>,
+    /// Optional custom display order for the Pinned page (lowercased `name|target` keys).
+    #[serde(default)]
+    pub pinned_order: Vec<String>,
+}
+
+/// Stable case-insensitive identity key for matching/ordering launcher items.
+pub fn item_key(item: &ItemConfig) -> String {
+    format!("{}|{}", item.name.to_lowercase(), item.target.to_lowercase())
 }
 
 /// Queries Windows local UTC offset in hours (falls back to 0.0 if unavailable).
@@ -305,6 +313,7 @@ impl Default for Config {
             pages: Vec::new(),
             monitor: MonitorConfig::default(),
             pinned_extras: Vec::new(),
+            pinned_order: Vec::new(),
         }
     }
 }
