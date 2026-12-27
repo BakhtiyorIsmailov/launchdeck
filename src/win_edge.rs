@@ -481,6 +481,9 @@ pub fn position_edge_safe() {
     let placement = RT.with(|c| c.borrow_mut().as_mut().map(compute_edge_placement));
     if let Some(p) = placement {
         apply_edge_placement(p);
+        if !p.is_island || ANIM_START.with(|s| s.get().is_none()) {
+            crate::win_quick::position_quick_safe();
+        }
     }
 }
 

@@ -448,6 +448,7 @@ pub fn register_configured_hotkey(hwnd: HWND, spec: &str) -> String {
 
 pub fn handle_display_change() {
     crate::win_edge::position_edge_safe();
+    crate::win_quick::position_quick_safe();
     let visible = crate::RT.with(|c| c.borrow().as_ref().map(|r| r.state.panel_visible).unwrap_or(false));
     if visible {
         crate::win_panel::show_panel_safe();

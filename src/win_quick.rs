@@ -257,7 +257,8 @@ pub fn position_quick_safe() {
         if is_foreground_fullscreen(rt.panel_hwnd, rt.edge_hwnd, target_mon) {
             return Some((false, 0, 0, 0, 0, 0usize, false, Theme::from_name(&g.theme)));
         }
-        let scale = get_dpi_scale(qh);
+        // Always derive scale from the Island window/monitor so DPI or resolution changes stay pixel-locked.
+        let scale = get_dpi_scale(rt.edge_hwnd).max(0.5);
         let count = rt.state.reminders.active_actionable_count();
         let has_due = !rt.state.reminders.due_now_items().is_empty();
         let lw = if count > 0 { 44.0 } else { 22.0 };
@@ -269,19 +270,32 @@ pub fn position_quick_safe() {
             if rt.state.island_morph > 0.05 || rt.state.island_target_expanded || rt.state.island_toast.is_some() {
                 return Some((false, 0, 0, 0, 0, 0usize, false, Theme::from_name(&g.theme)));
             }
-            let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
-            let (idle_w, idle_h) = crate::win_edge::idle_dims(rt, max_lw);
-            let center_x = (work.left + work.right) / 2;
-            let island_left = center_x - (idle_w * scale * 0.5).round() as i32;
+            // Anchor straight to `edge_hwnd`'s live rect when available (stays exact across weather/media/DPI changes).
+            let mut er = RECT::default();
+            let got_edge = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetWindowRect(rt.edge_hwnd, &mut er).is_ok()
+            } && er.right > er.left && er.bottom > er.top;
+            let (island_left, island_top, island_h) = if got_edge {
+                (er.left, er.top, (er.bottom - er.top) as f32 / scale)
+            } else {
+                let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
+                let (idle_w, idle_h) = crate::win_edge::idle_dims(rt, max_lw);
+                let center_x = (work.left + work.right) / 2;
+                let left = center_x - (idle_w * scale * 0.5).round() as i32;
+                let top = if g.island_style == "notch" {
+                    work.top
+                } else {
+                    work.top + (4.0 * scale).round() as i32
+                };
+                (left, top, idle_h)
+            };
             // Island renderer leaves `3.0` logical px transparent `pad_x`, so `1.0` here yields a crisp ~4px visual gap.
             let gap = (1.0 * scale).round() as i32;
             let edge_pad = (8.0 * scale).round() as i32;
             let bx = (island_left - gap - px_w).max(work.left + edge_pad);
-            let by = if g.island_style == "notch" {
-                work.top + (((idle_h - 5.0 - lh) * 0.5).max(0.0) * scale).round() as i32
-            } else {
-                work.top + (5.5 * scale).round() as i32
-            };
+            let pill_inner_top = if g.island_style == "notch" { 0.0 } else { 2.0 };
+            let pill_inner_h = (island_h - if g.island_style == "notch" { 5.0 } else { 7.0 }).max(18.0);
+            let by = island_top + ((pill_inner_top + (pill_inner_h - lh) * 0.5) * scale).round() as i32;
             (bx, by)
         } else {
             (work.left + (8.0 * scale).round() as i32, work.top + (4.0 * scale).round() as i32)
@@ -332,19 +346,25 @@ fn layout_popup() {
         let rt = guard.as_ref()?;
         let g = &rt.state.config.general;
         let (_, work) = resolve_monitor_work_area(&g.island_monitor, None);
-        let scale = get_dpi_scale(ph);
-        let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
-        let idle_w = crate::win_edge::idle_dims(rt, max_lw).0;
-        Some((work, g.edge_button == crate::config::EdgePosition::Island, idle_w, Theme::from_name(&g.theme)))
+        let scale = get_dpi_scale(rt.edge_hwnd).max(0.5);
+        let mut er = RECT::default();
+        let got_edge = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(rt.edge_hwnd, &mut er).is_ok()
+        } && er.right > er.left && rt.state.island_morph < 0.05 && rt.state.island_toast.is_none();
+        let island_left = if got_edge {
+            er.left
+        } else {
+            let max_lw = ((work.right - work.left) as f32 / scale - 24.0).max(74.0);
+            let idle_w = crate::win_edge::idle_dims(rt, max_lw).0;
+            (work.left + work.right) / 2 - (idle_w * scale * 0.5).round() as i32
+        };
+        Some((work, g.edge_button == crate::config::EdgePosition::Island, island_left, scale, Theme::from_name(&g.theme)))
     });
-    let Some((work, is_island, idle_w, theme)) = cfg else { return };
-    let scale = get_dpi_scale(ph);
+    let Some((work, is_island, island_left, scale, theme)) = cfg else { return };
     let px_w = (324.0 * scale).round() as i32;
     let px_h = (popup_logical_height(rows) * scale).round() as i32;
     let pad = (8.0 * scale).round() as i32;
     let x = if is_island {
-        let center_x = (work.left + work.right) / 2;
-        let island_left = center_x - (idle_w * scale * 0.5).round() as i32;
         let gap = (1.0 * scale).round() as i32;
         (island_left - gap - px_w).clamp(work.left + pad, (work.right - px_w - pad).max(work.left + pad))
     } else {
