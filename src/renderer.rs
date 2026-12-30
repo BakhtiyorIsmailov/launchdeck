@@ -1464,12 +1464,55 @@ impl Renderer {
                         1.5,
                         banner_col,
                     );
+                    let text_right_pad = if state.layout.matrix_toggle_rect.is_some() {
+                        110.0
+                    } else {
+                        26.0
+                    };
                     self.draw_text_tnum(
                         text,
                         &self.fmt_card_sub,
-                        RectF::new(draw_br.x + 18.0, draw_br.y, draw_br.w - 26.0, draw_br.h),
+                        RectF::new(draw_br.x + 18.0, draw_br.y, (draw_br.w - text_right_pad).max(60.0), draw_br.h),
                         theme.text_secondary,
                     );
+                    if let Some(tr) = state.layout.matrix_toggle_rect {
+                        let dtr = RectF::new(tr.x, cr.y + tr.y - sy, tr.w, tr.h);
+                        let hov = state.hover == HitTarget::MatrixToggle;
+                        let is_m = state.layout.matrix_active;
+                        self.fill_round(
+                            dtr,
+                            5.0,
+                            if is_m {
+                                with_alpha(active_page_accent, if hov { 0.34 } else { 0.24 })
+                            } else if hov {
+                                theme.card_hover
+                            } else {
+                                with_alpha(theme.card_bg, 0.72)
+                            },
+                        );
+                        self.stroke_round(
+                            dtr,
+                            5.0,
+                            if is_m {
+                                with_alpha(active_page_accent, 0.80)
+                            } else if hov {
+                                theme.card_border_hover
+                            } else {
+                                theme.card_border
+                            },
+                            1.0,
+                        );
+                        self.draw_text(
+                            if is_m { "⊞ Matrix" } else { "≡ Flow" },
+                            &self.fmt_btn,
+                            dtr,
+                            if is_m || hov {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            },
+                        );
+                    }
                 }
             }
             if let (Some(sr), Some(snap)) = (state.layout.usage_fleet_strip, state.usage.as_ref()) {
@@ -1543,6 +1586,39 @@ impl Renderer {
                 active_page_accent
             };
 
+            // Framed empty slots in Matrix Grid mode.
+            if state.layout.matrix_active {
+                let drag_slot = state
+                    .drag_tile
+                    .as_ref()
+                    .filter(|d| d.active && d.target_nav.is_none())
+                    .and_then(|d| d.target_slot);
+                for slot in &state.layout.matrix_slots {
+                    if slot.occupied.is_some() {
+                        continue;
+                    }
+                    let sr = RectF::new(slot.rect.x, cr.y + slot.rect.y - sy, slot.rect.w, slot.rect.h);
+                    if sr.bottom() < cr.y || sr.y > cr.bottom() {
+                        continue;
+                    }
+                    let is_drop = drag_slot == Some((slot.row, slot.col));
+                    if is_drop {
+                        self.fill_round(sr, 9.0, with_alpha(theme.accent, if theme.is_light { 0.14 } else { 0.20 }));
+                        self.stroke_round(sr, 9.0, theme.accent, 1.7);
+                        self.draw_text("Drop here", &self.fmt_card_sub, sr, theme.text_primary);
+                    } else {
+                        self.fill_round(sr, 9.0, with_alpha(theme.card_bg, if theme.is_light { 0.35 } else { 0.24 }));
+                        self.stroke_round(sr, 9.0, with_alpha(theme.card_border, if theme.is_light { 0.72 } else { 0.62 }), 1.0);
+                        // Subtle corner frame ticks + center crosshair mark.
+                        let tick = with_alpha(theme.text_muted, if theme.is_light { 0.28 } else { 0.26 });
+                        let cx = sr.x + sr.w * 0.5;
+                        let cy = sr.y + sr.h * 0.5;
+                        self.fill_round(RectF::new(cx - 5.0, cy - 0.6, 10.0, 1.2), 0.6, tick);
+                        self.fill_round(RectF::new(cx - 0.6, cy - 5.0, 1.2, 10.0), 0.6, tick);
+                    }
+                }
+            }
+
             // Iterate by index to avoid cloning `state.layout.cards` on every repaint.
             for ci in 0..state.layout.cards.len() {
                 let cl = &state.layout.cards[ci];
@@ -1558,13 +1634,18 @@ impl Renderer {
                         self.fill_round(draw_r, 9.0, with_alpha(theme.bg, 0.58));
                         self.stroke_round(draw_r, 9.0, with_alpha(card_accent, 0.55), 1.2);
                     } else if d.active && d.target_nav.is_none() && d.target_card == Some(cl.item_idx) {
-                        let bar_x = if d.target_after {
-                            draw_r.right() + 3.25
+                        if state.layout.matrix_active {
+                            self.fill_round(draw_r, 9.0, with_alpha(theme.accent, 0.12));
+                            self.stroke_round(draw_r, 9.0, theme.accent, 1.8);
                         } else {
-                            draw_r.x - 6.75
-                        };
-                        let bar = RectF::new(bar_x, draw_r.y + 4.0, 3.5, (draw_r.h - 8.0).max(16.0));
-                        self.fill_round(bar, 1.75, theme.accent);
+                            let bar_x = if d.target_after {
+                                draw_r.right() + 3.25
+                            } else {
+                                draw_r.x - 6.75
+                            };
+                            let bar = RectF::new(bar_x, draw_r.y + 4.0, 3.5, (draw_r.h - 8.0).max(16.0));
+                            self.fill_round(bar, 1.75, theme.accent);
+                        }
                     }
                 }
             }
@@ -1588,6 +1669,14 @@ impl Renderer {
                         } else {
                             item.name.clone()
                         }
+                    } else if let Some(ti) = d.target_card.filter(|_| state.layout.matrix_active) {
+                        if let Some(other) = state.displayed_items.get(ti) {
+                            format!("{}  ⇄  {}", item.name, other.name)
+                        } else {
+                            item.name.clone()
+                        }
+                    } else if let Some((r, c)) = d.target_slot.filter(|_| state.layout.matrix_active) {
+                        format!("{}  →  R{}·C{}", item.name, r + 1, c + 1)
                     } else {
                         item.name.clone()
                     };

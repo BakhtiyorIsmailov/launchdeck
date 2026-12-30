@@ -7,7 +7,7 @@ use crate::ui::compute_island_bands;
 use crate::win_menus::show_edge_context_menu;
 use crate::win_panel::{show_panel_safe, toggle_panel_safe};
 use crate::win_shell::{
-    anim_frame_ms, get_dpi_scale, handle_display_change, handle_session_end,
+    anim_frame_ms, get_monitor_dpi_scale, handle_display_change, handle_session_end,
     is_foreground_fullscreen, local_second, resolve_monitor_work_area, WM_DROPFILES_MSG,
     WM_MOUSELEAVE_MSG, WM_NCHITTEST_MSG, SPI_SETWORKAREA_ID,
 };
@@ -40,6 +40,7 @@ const TIMER_TICKER: usize = 7;
 const TIMER_TOAST: usize = 8;
 const TIMER_TASK_DIGEST: usize = 9;
 const TIMER_QUOTA_NUDGE: usize = 10;
+const TIMER_DISPLAY_SETTLE: usize = 11;
 const TOAST_MS: u32 = 4200;
 
 thread_local! {
@@ -285,7 +286,7 @@ pub fn compute_edge_placement(rt: &mut Runtime) -> EdgePlacement {
             pill_lh: 0.0,
         };
     }
-    let scale = get_dpi_scale(rt.edge_hwnd);
+    let scale = get_monitor_dpi_scale(target_mon).max(0.5);
     rt.state.edge_dpi_scale = scale;
 
     if edge == EdgePosition::Island {
@@ -473,6 +474,14 @@ pub fn apply_edge_placement(p: EdgePlacement) {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(p.edge_hwnd, None, false);
+        }
+    }
+}
+
+pub fn schedule_display_settle_safe() {
+    if let Some(edge_hwnd) = RT.with(|c| c.borrow().as_ref().map(|r| r.edge_hwnd)) {
+        unsafe {
+            let _ = SetTimer(edge_hwnd, TIMER_DISPLAY_SETTLE, 250, None);
         }
     }
 }
@@ -678,6 +687,15 @@ pub unsafe extern "system" fn edge_wnd_proc(
                     position_edge_safe();
                     if done {
                         crate::win_quick::position_quick_safe();
+                    }
+                }
+                TIMER_DISPLAY_SETTLE => {
+                    let _ = KillTimer(hwnd, TIMER_DISPLAY_SETTLE);
+                    position_edge_safe();
+                    crate::win_quick::position_quick_safe();
+                    let visible = RT.with(|c| c.borrow().as_ref().map(|r| r.state.panel_visible).unwrap_or(false));
+                    if visible {
+                        crate::win_panel::show_panel_safe();
                     }
                 }
                 TIMER_LEAVE => {

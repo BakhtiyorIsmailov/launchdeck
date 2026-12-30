@@ -18,7 +18,6 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
@@ -86,6 +85,11 @@ extern "system" {
 extern "system" {
     fn GetCurrentProcess() -> *mut std::ffi::c_void;
     fn SetProcessWorkingSetSize(h_proc: *mut std::ffi::c_void, min: usize, max: usize) -> i32;
+}
+
+#[link(name = "shcore")]
+extern "system" {
+    fn GetDpiForMonitor(hmon: HMONITOR, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
 }
 
 #[repr(C)]
@@ -156,12 +160,15 @@ pub fn log_diagnostic(msg: &str) {
     }
 }
 
-pub fn get_dpi_scale(hwnd: HWND) -> f32 {
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi == 0 {
-        1.0
+/// Queries the monitor's live effective DPI directly (avoids stale HWND DPI on `WS_EX_LAYERED` windows after display/scale switches).
+pub fn get_monitor_dpi_scale(hmon: HMONITOR) -> f32 {
+    let mut dx: u32 = 0;
+    let mut dy: u32 = 0;
+    let hr = unsafe { GetDpiForMonitor(hmon, 0 /* MDT_EFFECTIVE_DPI */, &mut dx, &mut dy) };
+    if hr == 0 && dx >= 48 {
+        (dx as f32) / 96.0
     } else {
-        (dpi as f32) / 96.0
+        1.0
     }
 }
 
@@ -453,6 +460,8 @@ pub fn handle_display_change() {
     if visible {
         crate::win_panel::show_panel_safe();
     }
+    // Windows sometimes updates monitor DPI / rcWork slightly after WM_DISPLAYCHANGE.
+    crate::win_edge::schedule_display_settle_safe();
 }
 
 pub fn handle_session_end(fallback_hwnd: HWND) {

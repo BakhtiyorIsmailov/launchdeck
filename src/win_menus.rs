@@ -49,6 +49,7 @@ const CMD_TOGGLE_MEDIA: u32 = 1030;
 const CMD_TOGGLE_WEATHER: u32 = 1031;
 const CMD_TOGGLE_LIMITS: u32 = 1032;
 const CMD_OPEN_SETTINGS: u32 = 1033;
+const CMD_ARCHIVE_NOW: u32 = 1034;
 const CMD_THEME_BASE: u32 = 1100;
 const CMD_MON_IDX_BASE: u32 = 1200;
 
@@ -68,6 +69,8 @@ const CMD_TILE_CLEAR: u32 = 2007;
 const CMD_TILE_MOVE_LEFT: u32 = 2008;
 const CMD_TILE_MOVE_RIGHT: u32 = 2009;
 const CMD_TILE_RESET_PIN_ORDER: u32 = 2010;
+const CMD_TILE_TOGGLE_MATRIX: u32 = 2011;
+const CMD_TILE_COMPACT_MATRIX: u32 = 2012;
 const CMD_TILE_MOVE_PAGE_BASE: u32 = 2100;
 const CMD_TILE_MOVE_SEC_BASE: u32 = 2200;
 
@@ -312,6 +315,7 @@ pub fn show_tray_menu(hwnd: HWND) {
         let Ok(hmenu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN as usize, w!("Open LaunchDeck"));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_REFRESH_LIMITS as usize, w!("Refresh Limits"));
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_ARCHIVE_NOW as usize, w!("Archive Tokens & Chats Now"));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_RELOAD as usize, w!("Reload Config"));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_EDIT_CONFIG as usize, w!("Edit config.toml"));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_RESCAN as usize, w!("Rescan Installed Apps"));
@@ -394,6 +398,17 @@ pub fn show_tray_menu(hwnd: HWND) {
     match cmd {
         CMD_OPEN => show_panel_safe(),
         CMD_REFRESH_LIMITS => spawn_usage_fetch(Check::All),
+        CMD_ARCHIVE_NOW => {
+            let job = RT.with(|cell| {
+                let guard = cell.borrow();
+                let rt = guard.as_ref()?;
+                let dir = rt.state.config_path.parent()?.to_path_buf();
+                Some((rt.state.config.monitor.clone(), rt.state.config.archive.clone(), dir))
+            });
+            if let Some((mon, ac, dir)) = job {
+                crate::archive::spawn_archive(mon, ac, dir, true);
+            }
+        }
         CMD_RELOAD => reload_config_safe(false),
         CMD_RESCAN => reload_config_safe(true),
         CMD_EDIT_CONFIG => {
@@ -424,6 +439,7 @@ pub fn show_edge_context_menu(hwnd: HWND) {
         let Ok(hmenu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN as usize, w!("Toggle LaunchDeck"));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_REFRESH_LIMITS as usize, w!("Refresh Limits"));
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_ARCHIVE_NOW as usize, w!("Archive Tokens & Chats Now"));
         if timer_active {
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TIMER_STOP as usize, w!("Stop Focus Timer"));
         }
@@ -488,6 +504,17 @@ pub fn show_edge_context_menu(hwnd: HWND) {
     match cmd {
         CMD_OPEN => toggle_panel_safe(),
         CMD_REFRESH_LIMITS => spawn_usage_fetch(Check::All),
+        CMD_ARCHIVE_NOW => {
+            let job = RT.with(|cell| {
+                let guard = cell.borrow();
+                let rt = guard.as_ref()?;
+                let dir = rt.state.config_path.parent()?.to_path_buf();
+                Some((rt.state.config.monitor.clone(), rt.state.config.archive.clone(), dir))
+            });
+            if let Some((mon, ac, dir)) = job {
+                crate::archive::spawn_archive(mon, ac, dir, true);
+            }
+        }
         CMD_EDGE_UP | CMD_EDGE_CENTER | CMD_EDGE_DOWN => {
             let ratio = match cmd {
                 CMD_EDGE_UP => 0.0,
@@ -586,14 +613,99 @@ pub fn show_usage_context_menu(hwnd: HWND, usage_idx: usize) {
     }
 }
 
+pub fn show_page_bg_context_menu(hwnd: HWND) {
+    let Some((is_matrix, on_pinned, has_pin_order)) = RT.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let rt = guard.as_mut()?;
+        if !rt.state.is_page_reorderable() {
+            return None;
+        }
+        rt.state.menu_open = true;
+        Some((
+            rt.state.is_page_matrix(),
+            rt.state.active_page_id() == "__pinned__",
+            !rt.state.config.pinned_order.is_empty(),
+        ))
+    }) else {
+        return;
+    };
+
+    let cmd = unsafe {
+        let Ok(hmenu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            CMD_TILE_TOGGLE_MATRIX as usize,
+            if is_matrix {
+                w!("Use Flow Layout (Compact)")
+            } else {
+                w!("Use Matrix Grid (Framed Slots)")
+            },
+        );
+        if is_matrix {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_TILE_COMPACT_MATRIX as usize,
+                w!("Compact Empty Gaps"),
+            );
+        }
+        if on_pinned && has_pin_order && !is_matrix {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_TILE_RESET_PIN_ORDER as usize,
+                w!("Reset Pinned Order"),
+            );
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let selected = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL_SAFE, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+        selected.0 as u32
+    };
+
+    RT.with(|cell| {
+        if let Some(rt) = cell.borrow_mut().as_mut() {
+            rt.state.menu_open = false;
+            let changed = match cmd {
+                CMD_TILE_TOGGLE_MATRIX => rt.state.toggle_page_matrix(),
+                CMD_TILE_COMPACT_MATRIX => rt.state.compact_matrix_page(),
+                CMD_TILE_RESET_PIN_ORDER => rt.state.reset_pinned_order(),
+                _ => false,
+            };
+            if changed {
+                match save_config(&rt.state.config_path, &rt.state.config) {
+                    Ok(()) => rt.state.status_error = None,
+                    Err(e) => rt.state.status_error = Some(e),
+                }
+            }
+        }
+    });
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
 pub fn show_tile_context_menu(hwnd: HWND, item_idx: usize) {
-    let Some((item, reorderable, displayed_len, on_pinned, has_pin_order, page_targets, home_page_id, sections)) =
+    let Some((item, reorderable, is_matrix, displayed_len, on_pinned, has_pin_order, page_targets, home_page_id, sections)) =
         RT.with(|cell| {
             let mut guard = cell.borrow_mut();
             let rt = guard.as_mut()?;
             rt.state.menu_open = true;
             let item = rt.state.displayed_items.get(item_idx)?.clone();
             let reorderable = rt.state.is_page_reorderable();
+            let is_matrix = rt.state.is_page_matrix();
             let displayed_len = rt.state.displayed_items.len();
             let on_pinned = rt.state.active_page_id() == "__pinned__" && rt.state.search_query.trim().is_empty();
             let has_pin_order = !rt.state.config.pinned_order.is_empty();
@@ -606,15 +718,19 @@ pub fn show_tile_context_menu(hwnd: HWND, item_idx: usize) {
                 .map(|p| (p.id.clone(), p.title.clone()))
                 .collect();
             let home_page_id = rt.state.item_home_page_id(&item);
-            let sections: Vec<String> = rt
-                .state
-                .active_page_sections()
-                .into_iter()
-                .take(64)
-                .collect();
+            let sections: Vec<String> = if is_matrix {
+                Vec::new()
+            } else {
+                rt.state
+                    .active_page_sections()
+                    .into_iter()
+                    .take(64)
+                    .collect()
+            };
             Some((
                 item,
                 reorderable,
+                is_matrix,
                 displayed_len,
                 on_pinned,
                 has_pin_order,
@@ -678,16 +794,34 @@ pub fn show_tile_context_menu(hwnd: HWND, item_idx: usize) {
             if reorderable {
                 let _ = AppendMenuW(
                     hmenu,
-                    if item_idx > 0 { MF_STRING } else { MF_STRING | MF_GRAYED },
+                    if is_matrix || item_idx > 0 { MF_STRING } else { MF_STRING | MF_GRAYED },
                     CMD_TILE_MOVE_LEFT as usize,
                     w!("Move Earlier (←)"),
                 );
                 let _ = AppendMenuW(
                     hmenu,
-                    if item_idx + 1 < displayed_len { MF_STRING } else { MF_STRING | MF_GRAYED },
+                    if is_matrix || item_idx + 1 < displayed_len { MF_STRING } else { MF_STRING | MF_GRAYED },
                     CMD_TILE_MOVE_RIGHT as usize,
                     w!("Move Later (→)"),
                 );
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    CMD_TILE_TOGGLE_MATRIX as usize,
+                    if is_matrix {
+                        w!("Use Flow Layout (Compact)")
+                    } else {
+                        w!("Use Matrix Grid (Framed Slots)")
+                    },
+                );
+                if is_matrix {
+                    let _ = AppendMenuW(
+                        hmenu,
+                        MF_STRING,
+                        CMD_TILE_COMPACT_MATRIX as usize,
+                        w!("Compact Empty Gaps"),
+                    );
+                }
             }
             if !page_targets.is_empty() {
                 if let Ok(sub) = CreatePopupMenu() {
@@ -945,6 +1079,36 @@ pub fn show_tile_context_menu(hwnd: HWND, item_idx: usize) {
             RT.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
                     if rt.state.reset_pinned_order() {
+                        match save_config(&rt.state.config_path, &rt.state.config) {
+                            Ok(()) => rt.state.status_error = None,
+                            Err(e) => rt.state.status_error = Some(e),
+                        }
+                    }
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        CMD_TILE_TOGGLE_MATRIX => {
+            RT.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if rt.state.toggle_page_matrix() {
+                        match save_config(&rt.state.config_path, &rt.state.config) {
+                            Ok(()) => rt.state.status_error = None,
+                            Err(e) => rt.state.status_error = Some(e),
+                        }
+                    }
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        CMD_TILE_COMPACT_MATRIX => {
+            RT.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if rt.state.compact_matrix_page() {
                         match save_config(&rt.state.config_path, &rt.state.config) {
                             Ok(()) => rt.state.status_error = None,
                             Err(e) => rt.state.status_error = Some(e),

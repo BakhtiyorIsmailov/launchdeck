@@ -27,6 +27,55 @@ pub struct Config {
     /// Optional custom display order for the Pinned page (lowercased `name|target` keys).
     #[serde(default)]
     pub pinned_order: Vec<String>,
+    /// Page IDs (`"__pinned__"` or `page.id`) using free-placement framed Matrix Grid mode.
+    #[serde(default)]
+    pub matrix_pages: Vec<String>,
+    /// Saved `(row, col)` coordinates for items on Matrix Grid pages.
+    #[serde(default)]
+    pub grid_slots: Vec<GridSlot>,
+    /// Daily token usage, quota history, and chat transcript archiver settings.
+    #[serde(default)]
+    pub archive: ArchiveConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchiveConfig {
+    pub enabled: bool,
+    /// Root folder for TSV ledgers & archived chats (empty = `<data_dir>\archive`).
+    pub path: String,
+    /// `"metadata"`, `"compact"` (default), or `"raw"`.
+    pub chat_mode: String,
+    /// Also archive Antigravity `transcript_full.jsonl` when true.
+    pub include_full_transcripts: bool,
+    /// Redact common secret prefixes (`sk-`, `AIza`, `ghp_`, `github_pat_`, `Bearer `) in compact mode.
+    pub redact_secrets: bool,
+    /// Minimum minutes between automatic incremental archive passes (5..=1440).
+    pub interval_mins: u32,
+    /// Compress closed monthly chat folders older than N days via built-in `tar.exe` (`0` = disabled).
+    pub compress_after_days: u32,
+}
+
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: String::new(),
+            chat_mode: "compact".to_string(),
+            include_full_transcripts: false,
+            redact_secrets: true,
+            interval_mins: 15,
+            compress_after_days: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridSlot {
+    pub page: String,
+    pub key: String,
+    pub row: usize,
+    pub col: usize,
 }
 
 /// Stable case-insensitive identity key for matching/ordering launcher items.
@@ -314,6 +363,9 @@ impl Default for Config {
             monitor: MonitorConfig::default(),
             pinned_extras: Vec::new(),
             pinned_order: Vec::new(),
+            matrix_pages: Vec::new(),
+            grid_slots: Vec::new(),
+            archive: ArchiveConfig::default(),
         }
     }
 }
@@ -537,6 +589,14 @@ fn sanitize_config(cfg: &mut Config) {
     cfg.general.island_anim_ms = cfg.general.island_anim_ms.min(400);
     cfg.general.hover_leave_ms = cfg.general.hover_leave_ms.min(1000);
     cfg.general.weather_refresh_mins = cfg.general.weather_refresh_mins.clamp(5, 180);
+    let cm = cfg.archive.chat_mode.trim().to_ascii_lowercase();
+    cfg.archive.chat_mode = match cm.as_str() {
+        "raw" => "raw".to_string(),
+        "metadata" | "meta" | "off" => "metadata".to_string(),
+        _ => "compact".to_string(),
+    };
+    cfg.archive.interval_mins = cfg.archive.interval_mins.clamp(5, 1440);
+    cfg.archive.compress_after_days = cfg.archive.compress_after_days.min(3650);
     let unit = cfg.general.weather_unit.trim().to_ascii_lowercase();
     cfg.general.weather_unit = if unit.starts_with('f') {
         "fahrenheit".to_string()

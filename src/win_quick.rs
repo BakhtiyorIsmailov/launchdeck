@@ -7,7 +7,7 @@ use crate::reminders::{format_reminder_line, EntryKind, ReminderItem};
 use crate::theme::Theme;
 use crate::win_edge::{position_edge_safe, sync_reminder_timer};
 use crate::win_shell::{
-    apply_dwm_chrome, get_dpi_scale, is_foreground_fullscreen, resolve_monitor_work_area,
+    apply_dwm_chrome, get_monitor_dpi_scale, is_foreground_fullscreen, resolve_monitor_work_area,
 };
 use crate::RT;
 use std::cell::Cell;
@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
     LoadCursorW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos,
     SetWindowTextW, ShowWindow, HWND_TOPMOST, IDC_HAND, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -257,8 +258,8 @@ pub fn position_quick_safe() {
         if is_foreground_fullscreen(rt.panel_hwnd, rt.edge_hwnd, target_mon) {
             return Some((false, 0, 0, 0, 0, 0usize, false, Theme::from_name(&g.theme)));
         }
-        // Always derive scale from the Island window/monitor so DPI or resolution changes stay pixel-locked.
-        let scale = get_dpi_scale(rt.edge_hwnd).max(0.5);
+        // Always derive scale directly from the target monitor so stale HWND DPI after display/scale switches never shrinks the bubble.
+        let scale = get_monitor_dpi_scale(target_mon).max(0.5);
         let count = rt.state.reminders.active_actionable_count();
         let has_due = !rt.state.reminders.due_now_items().is_empty();
         let lw = if count > 0 { 44.0 } else { 22.0 };
@@ -345,8 +346,8 @@ fn layout_popup() {
         let guard = c.borrow();
         let rt = guard.as_ref()?;
         let g = &rt.state.config.general;
-        let (_, work) = resolve_monitor_work_area(&g.island_monitor, None);
-        let scale = get_dpi_scale(rt.edge_hwnd).max(0.5);
+        let (target_mon, work) = resolve_monitor_work_area(&g.island_monitor, None);
+        let scale = get_monitor_dpi_scale(target_mon).max(0.5);
         let mut er = RECT::default();
         let got_edge = unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetWindowRect(rt.edge_hwnd, &mut er).is_ok()
@@ -558,11 +559,23 @@ unsafe extern "system" fn quick_pill_proc(
                 rgb_cr(226, 232, 240)
             };
             fill_solid(hdc, rc, bg);
-            let scale = get_dpi_scale(hwnd);
+            let scale = RT.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|rt| {
+                        let (mon, _) = resolve_monitor_work_area(&rt.state.config.general.island_monitor, None);
+                        get_monitor_dpi_scale(mon)
+                    })
+                    .unwrap_or(1.0)
+            }).max(0.5);
             let (_, fb) = get_fonts(scale);
             let txt = if count > 0 { format!("+ {count}") } else { "+".to_string() };
             draw_text(hdc, &txt, rc, fg, fb, DT_CENTER.0);
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            position_quick_safe();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -611,7 +624,15 @@ unsafe extern "system" fn quick_pop_proc(
         WM_LBUTTONDOWN => {
             let px = (lparam.0 & 0xFFFF) as u16 as i16 as f32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
-            let scale = get_dpi_scale(hwnd).max(0.5);
+            let scale = RT.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|rt| {
+                        let (mon, _) = resolve_monitor_work_area(&rt.state.config.general.island_monitor, None);
+                        get_monitor_dpi_scale(mon)
+                    })
+                    .unwrap_or(1.0)
+            }).max(0.5);
             let lx = px / scale;
             let ly = py / scale;
 
@@ -677,7 +698,15 @@ unsafe extern "system" fn quick_pop_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let scale = get_dpi_scale(hwnd).max(0.5);
+            let scale = RT.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|rt| {
+                        let (mon, _) = resolve_monitor_work_area(&rt.state.config.general.island_monitor, None);
+                        get_monitor_dpi_scale(mon)
+                    })
+                    .unwrap_or(1.0)
+            }).max(0.5);
             let (fr, fb) = get_fonts(scale);
             let r_px = |x: f32, y: f32, w: f32, h: f32| RECT {
                 left: (x * scale).round() as i32,
@@ -770,6 +799,12 @@ unsafe extern "system" fn quick_pop_proc(
             );
 
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if POP_OPEN.with(|o| o.get()) {
+                layout_popup();
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

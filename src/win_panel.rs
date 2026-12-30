@@ -14,9 +14,11 @@ use crate::win_edge::{
     start_pomo_timer_safe, stop_pomo_timer_safe, sync_clock_timer, sync_reminder_timer,
     toggle_pomo_timer_safe,
 };
-use crate::win_menus::{show_tile_context_menu, show_tray_menu, show_usage_context_menu};
+use crate::win_menus::{
+    show_page_bg_context_menu, show_tile_context_menu, show_tray_menu, show_usage_context_menu,
+};
 use crate::win_shell::{
-    apply_dwm_chrome, get_dpi_scale, handle_display_change, handle_session_end,
+    apply_dwm_chrome, get_monitor_dpi_scale, handle_display_change, handle_session_end,
     monitor_count, register_configured_hotkey, register_tray_icon, remove_tray_icon,
     resolve_monitor_work_area, show_tray_notification, trim_working_set, HOTKEY_ID,
     NIN_BALLOONUSERCLICK, SPI_SETWORKAREA_ID, WM_AI_FINISHED, WM_CAPTURECHANGED_MSG,
@@ -88,12 +90,12 @@ pub fn show_panel_safe() {
         let rt = guard.as_mut()?;
         let anchor = rt.state.config.general.panel_anchor.trim().to_ascii_lowercase();
         let on_edge_mon = rt.state.config.general.edge_button != EdgePosition::Hidden;
-        let (_, work) = if on_edge_mon {
+        let (target_mon, work) = if on_edge_mon {
             resolve_monitor_work_area(&rt.state.config.general.island_monitor, None)
         } else {
             resolve_monitor_work_area("primary", Some(pt))
         };
-        let scale = get_dpi_scale(if on_edge_mon { rt.edge_hwnd } else { rt.panel_hwnd });
+        let scale = get_monitor_dpi_scale(target_mon).max(0.5);
         rt.state.dpi_scale = scale;
         rt.state.recompute_layout();
         rt.state.last_panel_dims = (rt.state.layout.width, rt.state.layout.height);
@@ -534,12 +536,56 @@ pub fn launch_item_safe(item: &ItemConfig) {
                 spawn_news_fetch(true);
                 return;
             }
+            if key == "archive_now" {
+                let job = RT.with(|c| {
+                    let guard = c.borrow();
+                    let rt = guard.as_ref()?;
+                    let dir = rt.state.config_path.parent()?.to_path_buf();
+                    Some((rt.state.config.monitor.clone(), rt.state.config.archive.clone(), dir))
+                });
+                if let Some((mon, ac, dir)) = job {
+                    crate::archive::spawn_archive(mon, ac, dir, true);
+                }
+                return;
+            }
+            if key == "archive_open" {
+                let path = RT.with(|c| {
+                    let guard = c.borrow();
+                    let rt = guard.as_ref()?;
+                    let dir = rt.state.config_path.parent()?;
+                    Some(crate::archive::resolve_archive_dir(&rt.state.config.archive, dir))
+                });
+                if let Some(p) = path {
+                    let _ = std::fs::create_dir_all(&p);
+                    let _ = open_shelf_path(hwnd, &p.to_string_lossy());
+                }
+                return;
+            }
             let mut need_rescan = false;
             let mut need_weather = false;
             let mut need_news = false;
             let theme_opt = RT.with(|c| {
                 let mut guard = c.borrow_mut();
                 let rt = guard.as_mut()?;
+                let arch_cfg = &mut rt.state.config.archive;
+                if key == "archive_enabled" {
+                    arch_cfg.enabled = !arch_cfg.enabled;
+                    let _ = save_config(&rt.state.config_path, &rt.state.config);
+                    rt.state.rebuild_pages();
+                    rt.state.rebuild_displayed();
+                    return Some(Theme::from_name(&rt.state.config.general.theme));
+                }
+                if key == "archive_chat_mode" {
+                    arch_cfg.chat_mode = match arch_cfg.chat_mode.as_str() {
+                        "compact" => "raw".to_string(),
+                        "raw" => "metadata".to_string(),
+                        _ => "compact".to_string(),
+                    };
+                    let _ = save_config(&rt.state.config_path, &rt.state.config);
+                    rt.state.rebuild_pages();
+                    rt.state.rebuild_displayed();
+                    return Some(Theme::from_name(&rt.state.config.general.theme));
+                }
                 let g = &mut rt.state.config.general;
                 match key {
                     "show_clock" => g.show_clock = !g.show_clock,
@@ -948,7 +994,8 @@ pub unsafe extern "system" fn panel_wnd_proc(
         WM_DPICHANGED => {
             let visible = RT.with(|c| {
                 if let Some(rt) = c.borrow_mut().as_mut() {
-                    rt.state.dpi_scale = get_dpi_scale(hwnd);
+                    let (mon, _) = resolve_monitor_work_area(&rt.state.config.general.island_monitor, None);
+                    rt.state.dpi_scale = get_monitor_dpi_scale(mon).max(0.5);
                     rt.state.panel_visible
                 } else {
                     false
@@ -1022,7 +1069,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 }
                 Some(MoveUpdate::Hover(hit)) => {
                     let cursor_id = match hit {
-                        HitTarget::None | HitTarget::SearchBox => IDC_ARROW,
+                        HitTarget::None | HitTarget::SearchBox | HitTarget::EmptySlot(_, _) => IDC_ARROW,
                         _ => IDC_HAND,
                     };
                     if let Ok(cur) = LoadCursorW(None, cursor_id) {
@@ -1078,6 +1125,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
                             target_card: None,
                             target_after: false,
                             target_nav: None,
+                            target_slot: None,
                         }),
                         _ => None,
                     };
@@ -1125,6 +1173,8 @@ pub unsafe extern "system" fn panel_wnd_proc(
                             ) {
                                 changed = rt.state.move_item_to_page(&item, &page_id);
                             }
+                        } else if let Some((r, c)) = d.target_slot {
+                            changed = rt.state.place_item_in_slot(d.item_idx, r, c);
                         } else if let Some(dst_idx) = d.target_card {
                             changed = rt.state.reorder_displayed(d.item_idx, dst_idx, d.target_after);
                         }
@@ -1174,6 +1224,15 @@ pub unsafe extern "system" fn panel_wnd_proc(
                     }
                     HitTarget::WeatherPill => {
                         spawn_weather_fetch(true);
+                        Action::Repaint
+                    }
+                    HitTarget::MatrixToggle => {
+                        if rt.state.toggle_page_matrix() {
+                            match save_config(&rt.state.config_path, &rt.state.config) {
+                                Ok(()) => rt.state.status_error = None,
+                                Err(e) => rt.state.status_error = Some(e),
+                            }
+                        }
                         Action::Repaint
                     }
                     HitTarget::HeaderBtn(HeaderButton::Close) => Action::Hide,
@@ -1235,6 +1294,7 @@ pub unsafe extern "system" fn panel_wnd_proc(
             enum RightHit {
                 Tile(usize),
                 Usage(usize),
+                PageBg,
             }
             let hit = RT.with(|c| {
                 let guard = c.borrow();
@@ -1243,12 +1303,15 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 match rt.state.hit_test(px / scale, py / scale) {
                     HitTarget::Card(idx) => Some(RightHit::Tile(idx)),
                     HitTarget::UsageCard(idx) => Some(RightHit::Usage(idx)),
+                    HitTarget::EmptySlot(_, _) => Some(RightHit::PageBg),
+                    HitTarget::None if rt.state.is_page_reorderable() && rt.state.layout.content_rect.contains(px / scale, py / scale) => Some(RightHit::PageBg),
                     _ => None,
                 }
             });
             match hit {
                 Some(RightHit::Tile(idx)) => show_tile_context_menu(hwnd, idx),
                 Some(RightHit::Usage(idx)) => show_usage_context_menu(hwnd, idx),
+                Some(RightHit::PageBg) => show_page_bg_context_menu(hwnd),
                 None => {}
             }
             LRESULT(0)

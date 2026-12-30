@@ -1,7 +1,7 @@
 use crate::catalog::scan_all_apps;
 use crate::clipboard::ClipboardState;
 use crate::commands::{eval_math, format_math, list_processes, parse_duration_secs};
-use crate::config::{item_exists, item_key, Config, EdgePosition, ItemConfig, ItemKind};
+use crate::config::{item_exists, item_key, Config, EdgePosition, GridSlot, ItemConfig, ItemKind};
 use crate::media::MediaInfo;
 use crate::news::NewsData;
 use crate::reminders::{format_reminder_line, EntryKind, RemindersState};
@@ -91,6 +91,16 @@ pub enum HitTarget {
     ClearSearch,
     ClockPill,
     WeatherPill,
+    MatrixToggle,
+    EmptySlot(usize, usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct MatrixSlotLayout {
+    pub row: usize,
+    pub col: usize,
+    pub rect: RectF,
+    pub occupied: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +114,7 @@ pub struct DragTile {
     pub target_card: Option<usize>,
     pub target_after: bool,
     pub target_nav: Option<usize>,
+    pub target_slot: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +150,9 @@ pub struct PanelLayout {
     pub content_rect: RectF,
     pub nav_items: Vec<NavLayout>,
     pub page_banner: Option<(String, RectF)>,
+    pub matrix_toggle_rect: Option<RectF>,
+    pub matrix_active: bool,
+    pub matrix_slots: Vec<MatrixSlotLayout>,
     pub usage_fleet_strip: Option<RectF>,
     pub usage_cards: Vec<(usize, RectF)>,
     pub session_cards: Vec<(usize, RectF)>,
@@ -855,6 +869,50 @@ impl AppState {
         push("Trim RAM on Hide", format!("Status: {} · Shrinks idle WS", onoff(g.trim_ram_on_hide)), "trim_ram_on_hide", onoff(g.trim_ram_on_hide), acc(g.trim_ram_on_hide), "Appearance & Behavior");
         push("Index Store (UWP)", format!("Status: {} · Rescans apps", onoff(g.scan_uwp_apps)), "scan_uwp_apps", onoff(g.scan_uwp_apps), acc(g.scan_uwp_apps), "Appearance & Behavior");
         push("Edit config.toml", "Open full config in editor".into(), "edit_config", "CF", "#F59E0B", "Appearance & Behavior");
+
+        // Data & Daily Archive
+        let ac = &self.config.archive;
+        let arch_dir = crate::archive::resolve_archive_dir(
+            ac,
+            self.config_path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+        );
+        push(
+            "Daily Archive",
+            format!("Status: {} · Saves tokens, quotas & chats", onoff(ac.enabled)),
+            "archive_enabled",
+            onoff(ac.enabled),
+            acc(ac.enabled),
+            "Data & Archive",
+        );
+        let mode_lbl = match ac.chat_mode.as_str() {
+            "raw" => "Raw (lossless)",
+            "metadata" => "Metadata only",
+            _ => "Compact (no blobs)",
+        };
+        push(
+            "Chat Archive Mode",
+            format!("{mode_lbl} · Click to cycle"),
+            "archive_chat_mode",
+            match ac.chat_mode.as_str() { "raw" => "RW", "metadata" => "MD", _ => "CP" },
+            "#38BDF8",
+            "Data & Archive",
+        );
+        let (last_ep, last_cnt) = crate::archive::last_run_info();
+        let now_sub = if last_ep > 0 {
+            let age = fmt_age(last_ep).unwrap_or_else(|| "just now".to_string());
+            format!("Last run: {age} ({last_cnt} files) · Click to run")
+        } else {
+            "Run incremental backup & ledger update now".to_string()
+        };
+        push("Archive Now", now_sub, "archive_now", "SV", "#10B981", "Data & Archive");
+        push(
+            "Open Archive Folder",
+            arch_dir.to_string_lossy().to_string(),
+            "archive_open",
+            "FD",
+            "#F59E0B",
+            "Data & Archive",
+        );
         v
     }
 
@@ -1403,6 +1461,9 @@ impl AppState {
         let mut cur_y = CONTENT_PAD_TOP;
         let searching = !self.search_query.trim().is_empty();
         let mut page_banner: Option<(String, RectF)> = None;
+        let mut matrix_toggle_rect: Option<RectF> = None;
+        let matrix_active = !searching && self.is_page_matrix();
+        let mut matrix_slots: Vec<MatrixSlotLayout> = Vec::new();
 
         if !searching {
             let active_id = self
@@ -1460,7 +1521,29 @@ impl AppState {
                     avail_w,
                     28.0,
                 );
+                if self.is_page_reorderable() {
+                    let tw = 96.0;
+                    matrix_toggle_rect = Some(RectF::new(br.right() - tw - 5.0, br.y + 4.0, tw, 20.0));
+                }
                 page_banner = Some((sub, br));
+                cur_y += 38.0;
+            } else if self.is_page_reorderable() {
+                let br = RectF::new(
+                    content_rect.x + CONTENT_PAD_X,
+                    cur_y,
+                    avail_w,
+                    28.0,
+                );
+                let tw = 96.0;
+                matrix_toggle_rect = Some(RectF::new(br.right() - tw - 5.0, br.y + 4.0, tw, 20.0));
+                page_banner = Some((
+                    if matrix_active {
+                        "Matrix grid · Drag to any frame or swap tiles".to_string()
+                    } else {
+                        "Drag tiles to reorder · Switch to Matrix for free grid slots".to_string()
+                    },
+                    br,
+                ));
                 cur_y += 38.0;
             }
 
@@ -1545,6 +1628,73 @@ impl AppState {
             if rows > 0 {
                 cur_y += (rows as f32) * (CARD_H + CARD_GAP);
             }
+        } else if matrix_active {
+            let pid = self.active_page_id();
+            let mut used: HashSet<(usize, usize)> = HashSet::new();
+            let mut assigned: Vec<Option<(usize, usize)>> = vec![None; self.displayed_items.len()];
+            // First pass: keep saved slots that are still in-bounds and unique.
+            for (idx, it) in self.displayed_items.iter().enumerate() {
+                let key = item_key(it);
+                if let Some(slot) = self
+                    .config
+                    .grid_slots
+                    .iter()
+                    .find(|s| s.page == pid && s.key.eq_ignore_ascii_case(&key))
+                {
+                    if slot.col < cols && used.insert((slot.row, slot.col)) {
+                        assigned[idx] = Some((slot.row, slot.col));
+                    }
+                }
+            }
+            // Second pass: pack any unassigned/colliding items into the first free cells.
+            let mut scan_r = 0usize;
+            let mut scan_c = 0usize;
+            for slot in &mut assigned {
+                if slot.is_some() {
+                    continue;
+                }
+                while !used.insert((scan_r, scan_c)) {
+                    scan_c += 1;
+                    if scan_c >= cols {
+                        scan_c = 0;
+                        scan_r += 1;
+                    }
+                }
+                *slot = Some((scan_r, scan_c));
+            }
+            let max_occ_row = assigned
+                .iter()
+                .filter_map(|s| s.map(|(r, _)| r))
+                .max()
+                .unwrap_or(0);
+            let vis_rows = (((content_rect.h - cur_y - 12.0).max(0.0)) / (CARD_H + CARD_GAP))
+                .floor() as usize;
+            let total_rows = (max_occ_row + 2).max(vis_rows.max(4)).min(60);
+
+            matrix_slots.reserve(total_rows * cols);
+            for r in 0..total_rows {
+                for c in 0..cols {
+                    let x = content_rect.x + CONTENT_PAD_X + (c as f32) * (card_w + CARD_GAP);
+                    let y = cur_y + (r as f32) * (CARD_H + CARD_GAP);
+                    matrix_slots.push(MatrixSlotLayout {
+                        row: r,
+                        col: c,
+                        rect: RectF::new(x, y, card_w, CARD_H),
+                        occupied: None,
+                    });
+                }
+            }
+            for (idx, pos) in assigned.into_iter().enumerate() {
+                if let Some((r, c)) = pos {
+                    if r < total_rows && c < cols {
+                        let slot_idx = r * cols + c;
+                        let rect = matrix_slots[slot_idx].rect;
+                        matrix_slots[slot_idx].occupied = Some(idx);
+                        cards.push(CardLayout { item_idx: idx, rect });
+                    }
+                }
+            }
+            cur_y += (total_rows as f32) * (CARD_H + CARD_GAP);
         } else {
             let mut i = 0;
             let mut last_section: Option<String> = None;
@@ -1620,6 +1770,9 @@ impl AppState {
             content_rect,
             nav_items,
             page_banner,
+            matrix_toggle_rect,
+            matrix_active,
+            matrix_slots,
             usage_fleet_strip,
             usage_cards,
             session_cards,
@@ -1676,6 +1829,11 @@ impl AppState {
         }
         if self.layout.content_rect.contains(lx, ly) {
             let cy = ly - self.layout.content_rect.y + self.scroll_y;
+            if let Some(tr) = self.layout.matrix_toggle_rect {
+                if lx >= tr.x && lx <= tr.right() && cy >= tr.y && cy <= tr.bottom() {
+                    return HitTarget::MatrixToggle;
+                }
+            }
             for (uidx, urect) in &self.layout.usage_cards {
                 if lx >= urect.x && lx <= urect.right() && cy >= urect.y && cy <= urect.bottom() {
                     return HitTarget::UsageCard(*uidx);
@@ -1693,6 +1851,18 @@ impl AppState {
                     && cy <= card.rect.bottom()
                 {
                     return HitTarget::Card(card.item_idx);
+                }
+            }
+            if self.layout.matrix_active {
+                for slot in &self.layout.matrix_slots {
+                    if slot.occupied.is_none()
+                        && lx >= slot.rect.x
+                        && lx <= slot.rect.right()
+                        && cy >= slot.rect.y
+                        && cy <= slot.rect.bottom()
+                    {
+                        return HitTarget::EmptySlot(slot.row, slot.col);
+                    }
                 }
             }
         }
@@ -1733,6 +1903,130 @@ impl AppState {
         }
         let id = self.active_page_id();
         id == "__pinned__" || (!id.is_empty() && !id.starts_with("__"))
+    }
+
+    pub fn is_page_matrix(&self) -> bool {
+        if !self.is_page_reorderable() {
+            return false;
+        }
+        let id = self.active_page_id();
+        self.config.matrix_pages.iter().any(|p| p == id)
+    }
+
+    fn materialize_matrix_slots(&mut self) {
+        let pid = self.active_page_id().to_string();
+        if pid.is_empty() || !self.layout.matrix_active {
+            return;
+        }
+        let mut new_slots: Vec<GridSlot> = Vec::with_capacity(self.displayed_items.len());
+        for s in &self.layout.matrix_slots {
+            if let Some(idx) = s.occupied {
+                if let Some(it) = self.displayed_items.get(idx) {
+                    new_slots.push(GridSlot {
+                        page: pid.clone(),
+                        key: item_key(it),
+                        row: s.row,
+                        col: s.col,
+                    });
+                }
+            }
+        }
+        self.config.grid_slots.retain(|s| s.page != pid);
+        self.config.grid_slots.extend(new_slots);
+    }
+
+    pub fn toggle_page_matrix(&mut self) -> bool {
+        if !self.is_page_reorderable() {
+            return false;
+        }
+        let pid = self.active_page_id().to_string();
+        if let Some(pos) = self.config.matrix_pages.iter().position(|p| p == &pid) {
+            self.config.matrix_pages.remove(pos);
+        } else {
+            self.config.matrix_pages.push(pid.clone());
+            // Seed initial cell positions from current order when enabling for the first time.
+            let has_any = self.config.grid_slots.iter().any(|s| s.page == pid);
+            if !has_any {
+                let cols = self.config.general.columns.clamp(2, 5);
+                for (idx, it) in self.displayed_items.iter().enumerate() {
+                    self.config.grid_slots.push(GridSlot {
+                        page: pid.clone(),
+                        key: item_key(it),
+                        row: idx / cols,
+                        col: idx % cols,
+                    });
+                }
+            }
+        }
+        self.drag_tile = None;
+        self.recompute_layout();
+        true
+    }
+
+    pub fn place_item_in_slot(&mut self, item_idx: usize, dst_row: usize, dst_col: usize) -> bool {
+        let cols = self.config.general.columns.clamp(2, 5);
+        if !self.is_page_matrix() || dst_col >= cols || item_idx >= self.displayed_items.len() {
+            return false;
+        }
+        self.materialize_matrix_slots();
+        let pid = self.active_page_id().to_string();
+        let src_key = item_key(&self.displayed_items[item_idx]);
+        let Some(src_pos) = self
+            .config
+            .grid_slots
+            .iter()
+            .position(|s| s.page == pid && s.key.eq_ignore_ascii_case(&src_key))
+        else {
+            return false;
+        };
+        let (src_row, src_col) = (
+            self.config.grid_slots[src_pos].row,
+            self.config.grid_slots[src_pos].col,
+        );
+        if (src_row, src_col) == (dst_row, dst_col) {
+            return false;
+        }
+        if let Some(occ_pos) = self
+            .config
+            .grid_slots
+            .iter()
+            .position(|s| s.page == pid && s.row == dst_row && s.col == dst_col)
+        {
+            self.config.grid_slots[occ_pos].row = src_row;
+            self.config.grid_slots[occ_pos].col = src_col;
+        }
+        self.config.grid_slots[src_pos].row = dst_row;
+        self.config.grid_slots[src_pos].col = dst_col;
+        self.recompute_layout();
+        true
+    }
+
+    pub fn compact_matrix_page(&mut self) -> bool {
+        if !self.is_page_matrix() {
+            return false;
+        }
+        let pid = self.active_page_id().to_string();
+        let cols = self.config.general.columns.clamp(2, 5);
+        let mut ordered: Vec<String> = self
+            .layout
+            .matrix_slots
+            .iter()
+            .filter_map(|s| s.occupied.and_then(|i| self.displayed_items.get(i)).map(item_key))
+            .collect();
+        if ordered.is_empty() {
+            ordered = self.displayed_items.iter().map(item_key).collect();
+        }
+        self.config.grid_slots.retain(|s| s.page != pid);
+        for (i, key) in ordered.into_iter().enumerate() {
+            self.config.grid_slots.push(GridSlot {
+                page: pid.clone(),
+                key,
+                row: i / cols,
+                col: i % cols,
+            });
+        }
+        self.recompute_layout();
+        true
     }
 
     pub fn can_drag_item(&self, item_idx: usize) -> bool {
@@ -1805,6 +2099,7 @@ impl AppState {
 
         d.target_nav = None;
         d.target_card = None;
+        d.target_slot = None;
 
         // Sidebar drop: move onto a user page or pin onto Pinned.
         if self.layout.sidebar_rect.contains(lx, ly) {
@@ -1834,9 +2129,9 @@ impl AppState {
             return true;
         }
 
-        // Content drop: reorder before/after the nearest card.
+        // Content drop: Matrix cell placement/swap OR Flow before/after reorder.
         let cr = self.layout.content_rect;
-        if cr.contains(lx, ly) && !self.layout.cards.is_empty() {
+        if cr.contains(lx, ly) {
             if self.layout.max_scroll > 0.0 {
                 if ly < cr.y + 28.0 {
                     self.scroll_y = (self.scroll_y - 14.0).max(0.0);
@@ -1845,30 +2140,58 @@ impl AppState {
                 }
             }
             let cy = ly - cr.y + self.scroll_y;
-            let mut best: Option<(usize, bool, f32)> = None;
-            for cl in &self.layout.cards {
-                if lx >= cl.rect.x
-                    && lx <= cl.rect.right()
-                    && cy >= cl.rect.y
-                    && cy <= cl.rect.bottom()
-                {
-                    best = Some((cl.item_idx, lx > cl.rect.x + cl.rect.w * 0.5, 0.0));
-                    break;
+            if self.layout.matrix_active && !self.layout.matrix_slots.is_empty() {
+                let mut best: Option<(usize, usize, Option<usize>, f32)> = None;
+                for slot in &self.layout.matrix_slots {
+                    if lx >= slot.rect.x
+                        && lx <= slot.rect.right()
+                        && cy >= slot.rect.y
+                        && cy <= slot.rect.bottom()
+                    {
+                        best = Some((slot.row, slot.col, slot.occupied, 0.0));
+                        break;
+                    }
+                    let cx = slot.rect.x + slot.rect.w * 0.5;
+                    let rcy = slot.rect.y + slot.rect.h * 0.5;
+                    let dx = lx - cx;
+                    let dy = cy - rcy;
+                    let dist = dx * dx + dy * dy * 4.0;
+                    if best.is_none_or(|(_, _, _, bd)| dist < bd) {
+                        best = Some((slot.row, slot.col, slot.occupied, dist));
+                    }
                 }
-                let cx = cl.rect.x + cl.rect.w * 0.5;
-                let rcy = cl.rect.y + cl.rect.h * 0.5;
-                let dx = lx - cx;
-                let dy = cy - rcy;
-                // Weight vertical distance stronger so snapping prefers the cursor's row.
-                let dist = dx * dx + dy * dy * 4.0;
-                if best.is_none_or(|(_, _, bd)| dist < bd) {
-                    best = Some((cl.item_idx, lx > cx, dist));
+                if let Some((r, c, occ, _)) = best {
+                    if occ != Some(d.item_idx) {
+                        d.target_slot = Some((r, c));
+                        d.target_card = occ;
+                    }
                 }
-            }
-            if let Some((idx, after, _)) = best {
-                if idx != d.item_idx {
-                    d.target_card = Some(idx);
-                    d.target_after = after;
+            } else if !self.layout.cards.is_empty() {
+                let mut best: Option<(usize, bool, f32)> = None;
+                for cl in &self.layout.cards {
+                    if lx >= cl.rect.x
+                        && lx <= cl.rect.right()
+                        && cy >= cl.rect.y
+                        && cy <= cl.rect.bottom()
+                    {
+                        best = Some((cl.item_idx, lx > cl.rect.x + cl.rect.w * 0.5, 0.0));
+                        break;
+                    }
+                    let cx = cl.rect.x + cl.rect.w * 0.5;
+                    let rcy = cl.rect.y + cl.rect.h * 0.5;
+                    let dx = lx - cx;
+                    let dy = cy - rcy;
+                    // Weight vertical distance stronger so snapping prefers the cursor's row.
+                    let dist = dx * dx + dy * dy * 4.0;
+                    if best.is_none_or(|(_, _, bd)| dist < bd) {
+                        best = Some((cl.item_idx, lx > cx, dist));
+                    }
+                }
+                if let Some((idx, after, _)) = best {
+                    if idx != d.item_idx {
+                        d.target_card = Some(idx);
+                        d.target_after = after;
+                    }
                 }
             }
         }
@@ -1950,6 +2273,24 @@ impl AppState {
     }
 
     pub fn move_item_step(&mut self, item_idx: usize, delta: isize) -> bool {
+        if self.is_page_matrix() {
+            let cols = self.config.general.columns.clamp(2, 5);
+            let Some(slot) = self
+                .layout
+                .matrix_slots
+                .iter()
+                .find(|s| s.occupied == Some(item_idx))
+            else {
+                return false;
+            };
+            let cur_lin = (slot.row * cols + slot.col) as isize;
+            let next_lin = cur_lin + delta;
+            if next_lin < 0 {
+                return false;
+            }
+            let next = next_lin as usize;
+            return self.place_item_in_slot(item_idx, next / cols, next % cols);
+        }
         let len = self.displayed_items.len() as isize;
         let dst = item_idx as isize + delta;
         if dst < 0 || dst >= len {
@@ -2004,14 +2345,21 @@ impl AppState {
         };
         let key = item_key(item);
         let mut removed: Option<ItemConfig> = None;
+        let mut removed_from: Option<String> = None;
         for (pi, page) in self.config.pages.iter_mut().enumerate() {
             if let Some(pos) = page.items.iter().position(|it| item_key(it) == key) {
                 if pi == dst_pi {
                     return false;
                 }
+                removed_from = Some(page.id.clone());
                 removed = Some(page.items.remove(pos));
                 break;
             }
+        }
+        if let Some(src_pid) = removed_from {
+            self.config
+                .grid_slots
+                .retain(|s| !(s.page == src_pid && s.key.eq_ignore_ascii_case(&key)));
         }
         if removed.is_none() {
             if let Some(pos) = self
@@ -2092,6 +2440,9 @@ impl AppState {
             self.config
                 .pinned_order
                 .retain(|k| !k.eq_ignore_ascii_case(&key));
+            self.config
+                .grid_slots
+                .retain(|s| !(s.page == "__pinned__" && s.key.eq_ignore_ascii_case(&key)));
         }
         self.rebuild_pages();
         self.rebuild_displayed();

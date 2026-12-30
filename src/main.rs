@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod archive;
 mod catalog;
 mod clipboard;
 mod collect;
@@ -200,9 +201,14 @@ pub fn spawn_usage_fetch(check: Check) {
         }
         rt.state.usage_loading = true;
         let dir = rt.state.config_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        Some((rt.panel_hwnd.0 as isize, rt.state.config.monitor.clone(), dir))
+        Some((
+            rt.panel_hwnd.0 as isize,
+            rt.state.config.monitor.clone(),
+            rt.state.config.archive.clone(),
+            dir,
+        ))
     });
-    let Some((hwnd_raw, monitor, dir)) = job else {
+    let Some((hwnd_raw, monitor, archive_cfg, dir)) = job else {
         return;
     };
     let _ = std::thread::spawn(move || {
@@ -220,6 +226,9 @@ pub fn spawn_usage_fetch(check: Check) {
             }
         });
         COLLECTING.store(false, Ordering::SeqCst);
+        if crate::archive::is_due(&archive_cfg, false) {
+            let _ = crate::archive::run_archive_now(&monitor, &archive_cfg, &dir);
+        }
     });
 }
 
@@ -227,6 +236,23 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         log_diagnostic(&format!("PANIC: {info}"));
     }));
+    if std::env::args().any(|a| a == "--archive-now") {
+        let config_path = resolve_config_path();
+        let (config_path, cfg, _err) = load_or_create_config_path(config_path);
+        let dir = config_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let stats = crate::archive::run_archive_now(&cfg.monitor, &cfg.archive, &dir);
+        log_diagnostic(&format!(
+            "archive-now: files={} skipped={} quota+={} daily={} hourly={} sessions={} compressed={}",
+            stats.files_archived,
+            stats.files_skipped,
+            stats.quota_appended,
+            stats.daily_rows,
+            stats.hourly_rows,
+            stats.session_rows,
+            stats.months_compressed
+        ));
+        return;
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let toggle_msg = RegisterWindowMessageW(w!("LaunchDeck_Toggle_Msg"));
