@@ -242,14 +242,16 @@ fn main() {
         let dir = config_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let stats = crate::archive::run_archive_now(&cfg.monitor, &cfg.archive, &dir);
         log_diagnostic(&format!(
-            "archive-now: files={} skipped={} quota+={} daily={} hourly={} sessions={} compressed={}",
+            "archive-now: files={} skipped={} quota+={} daily={} hourly={} sessions={} compressed={} pruned={} cancelled={}",
             stats.files_archived,
             stats.files_skipped,
             stats.quota_appended,
             stats.daily_rows,
             stats.hourly_rows,
             stats.session_rows,
-            stats.months_compressed
+            stats.months_compressed,
+            stats.pruned_items,
+            stats.cancelled
         ));
         return;
     }

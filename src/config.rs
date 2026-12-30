@@ -42,7 +42,7 @@ pub struct Config {
 #[serde(default)]
 pub struct ArchiveConfig {
     pub enabled: bool,
-    /// Root folder for TSV ledgers & archived chats (empty = `<data_dir>\archive`).
+    /// Root folder for TSV ledgers & archived chats (e.g. `<archive_dir>`).
     pub path: String,
     /// `"metadata"`, `"compact"` (default), or `"raw"`.
     pub chat_mode: String,
@@ -54,6 +54,10 @@ pub struct ArchiveConfig {
     pub interval_mins: u32,
     /// Compress closed monthly chat folders older than N days via built-in `tar.exe` (`0` = disabled).
     pub compress_after_days: u32,
+    /// Retain archived chat files, `.tar.gz` months, and DB snapshots for N days (`0` = forever).
+    pub retention_days: u32,
+    /// Retain TSV analytics ledgers (`daily`, `hourly`, `quota`, `sessions`) for N days (`0` = forever).
+    pub ledger_retention_days: u32,
 }
 
 impl Default for ArchiveConfig {
@@ -66,6 +70,8 @@ impl Default for ArchiveConfig {
             redact_secrets: true,
             interval_mins: 15,
             compress_after_days: 30,
+            retention_days: 0,
+            ledger_retention_days: 0,
         }
     }
 }
@@ -597,6 +603,8 @@ fn sanitize_config(cfg: &mut Config) {
     };
     cfg.archive.interval_mins = cfg.archive.interval_mins.clamp(5, 1440);
     cfg.archive.compress_after_days = cfg.archive.compress_after_days.min(3650);
+    cfg.archive.retention_days = cfg.archive.retention_days.min(3650);
+    cfg.archive.ledger_retention_days = cfg.archive.ledger_retention_days.min(3650);
     let unit = cfg.general.weather_unit.trim().to_ascii_lowercase();
     cfg.general.weather_unit = if unit.starts_with('f') {
         "fahrenheit".to_string()

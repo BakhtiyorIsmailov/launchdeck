@@ -897,14 +897,82 @@ impl AppState {
             "#38BDF8",
             "Data & Archive",
         );
-        let (last_ep, last_cnt) = crate::archive::last_run_info();
-        let now_sub = if last_ep > 0 {
+        push(
+            "Keep Chats For",
+            format!("{} · Click to cycle (30d–5y / Forever)", crate::archive::fmt_retention_label(ac.retention_days)),
+            "archive_retention_days",
+            &crate::archive::fmt_retention_short(ac.retention_days),
+            if ac.retention_days == 0 { "#22C55E" } else { "#F59E0B" },
+            "Data & Archive",
+        );
+        push(
+            "Keep Ledgers For",
+            format!("{} · Token/quota TSV history", crate::archive::fmt_retention_label(ac.ledger_retention_days)),
+            "archive_ledger_days",
+            &crate::archive::fmt_retention_short(ac.ledger_retention_days),
+            if ac.ledger_retention_days == 0 { "#22C55E" } else { "#38BDF8" },
+            "Data & Archive",
+        );
+        let int_lbl = if ac.interval_mins >= 60 {
+            format!("{}h", ac.interval_mins / 60)
+        } else {
+            format!("{}m", ac.interval_mins)
+        };
+        push(
+            "Archive Interval",
+            format!("Every {int_lbl} · Click to cycle"),
+            "archive_interval_mins",
+            &int_lbl,
+            "#60A5FA",
+            "Data & Archive",
+        );
+        let cmp_lbl = if ac.compress_after_days == 0 {
+            "Off".to_string()
+        } else {
+            crate::archive::fmt_retention_label(ac.compress_after_days)
+        };
+        push(
+            "Compress After",
+            format!("{cmp_lbl} · tar.gz closed months"),
+            "archive_compress_days",
+            &crate::archive::fmt_retention_short(ac.compress_after_days),
+            if ac.compress_after_days > 0 { "#A78BFA" } else { "#64748B" },
+            "Data & Archive",
+        );
+        push(
+            "Full AG Transcripts",
+            format!("Status: {} · Includes transcript_full.jsonl", onoff(ac.include_full_transcripts)),
+            "archive_full_ag",
+            onoff(ac.include_full_transcripts),
+            acc(ac.include_full_transcripts),
+            "Data & Archive",
+        );
+        let running = crate::archive::is_running();
+        let (last_ep, last_cnt, last_pruned) = crate::archive::last_run_info();
+        let now_sub = if running {
+            "Running now… Click to stop after current file".to_string()
+        } else if last_ep > 0 {
             let age = fmt_age(last_ep).unwrap_or_else(|| "just now".to_string());
-            format!("Last run: {age} ({last_cnt} files) · Click to run")
+            format!("Last: {age} ({last_cnt} saved, {last_pruned} pruned) · Run")
         } else {
             "Run incremental backup & ledger update now".to_string()
         };
-        push("Archive Now", now_sub, "archive_now", "SV", "#10B981", "Data & Archive");
+        push(
+            if running { "Stop Archive" } else { "Archive Now" },
+            now_sub,
+            "archive_now",
+            if running { "ST" } else { "SV" },
+            if running { "#EF4444" } else { "#10B981" },
+            "Data & Archive",
+        );
+        push(
+            "Prune Expired Now",
+            "Delete only expired archive copies (never live chats)".to_string(),
+            "archive_prune",
+            "PR",
+            "#F97316",
+            "Data & Archive",
+        );
         push(
             "Open Archive Folder",
             arch_dir.to_string_lossy().to_string(),

@@ -30,8 +30,10 @@ const SESSIONS_FILE: &str = "sessions.tsv";
 const USAGE_CACHE_FILE: &str = "usage-cache.tsv";
 
 static ARCHIVING: AtomicBool = AtomicBool::new(false);
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_RUN_EPOCH: AtomicI64 = AtomicI64::new(0);
 static LAST_FILES_WRITTEN: AtomicI64 = AtomicI64::new(0);
+static LAST_PRUNED_COUNT: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Clone, Debug, Default)]
 pub struct ArchiveStats {
@@ -42,13 +44,50 @@ pub struct ArchiveStats {
     pub hourly_rows: usize,
     pub session_rows: usize,
     pub months_compressed: usize,
+    pub pruned_items: usize,
+    pub cancelled: bool,
 }
 
-pub fn last_run_info() -> (i64, usize) {
+pub fn is_running() -> bool {
+    ARCHIVING.load(Ordering::SeqCst)
+}
+
+pub fn request_cancel() {
+    if ARCHIVING.load(Ordering::SeqCst) {
+        CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn last_run_info() -> (i64, usize, usize) {
     (
         LAST_RUN_EPOCH.load(Ordering::Relaxed),
         LAST_FILES_WRITTEN.load(Ordering::Relaxed).max(0) as usize,
+        LAST_PRUNED_COUNT.load(Ordering::Relaxed).max(0) as usize,
     )
+}
+
+pub fn fmt_retention_label(days: u32) -> String {
+    match days {
+        0 => "Forever".to_string(),
+        30 => "30d (1mo)".to_string(),
+        90 => "90d (3mo)".to_string(),
+        180 => "180d (6mo)".to_string(),
+        d if d % 365 == 0 => {
+            let y = d / 365;
+            if y == 1 { "1 year".to_string() } else { format!("{y} years") }
+        }
+        d if d % 30 == 0 => format!("{} mo ({d}d)", d / 30),
+        d => format!("{d} days"),
+    }
+}
+
+pub fn fmt_retention_short(days: u32) -> String {
+    match days {
+        0 => "INF".to_string(),
+        d if d % 365 == 0 => format!("{}Y", d / 365),
+        d if d % 30 == 0 => format!("{}M", d / 30),
+        d => format!("{d}D"),
+    }
 }
 
 pub fn resolve_archive_dir(cfg: &ArchiveConfig, fallback_dir: &Path) -> PathBuf {
@@ -1102,6 +1141,132 @@ fn compress_closed_months(archive_dir: &Path, compress_after_days: u32, offset_s
     compressed
 }
 
+fn is_ymd_dir(name: &str) -> bool {
+    name.len() == 10
+        && name.as_bytes()[4] == b'-'
+        && name.as_bytes()[7] == b'-'
+        && name.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn month_end_ymd(ym: &str) -> Option<String> {
+    if ym.len() != 7 || ym.as_bytes()[4] != b'-' {
+        return None;
+    }
+    let y: i64 = ym[..4].parse().ok()?;
+    let m: i64 = ym[5..7].parse().ok()?;
+    if !(1..=12).contains(&m) {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let last_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return None,
+    };
+    Some(format!("{y:04}-{m:02}-{last_day:02}"))
+}
+
+fn prune_quota_history(archive_dir: &Path, cutoff_ymd: &str) -> usize {
+    let qpath = archive_dir.join(QUOTA_FILE);
+    let Ok(body) = fs::read_to_string(&qpath) else { return 0 };
+    let mut lines = body.lines();
+    let Some(hdr) = lines.next() else { return 0 };
+    let mut kept = String::with_capacity(body.len());
+    kept.push_str(hdr);
+    kept.push('\n');
+    let mut removed = 0usize;
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        if let Some(iso) = f.get(1) {
+            if iso.len() >= 10 && &iso[..10] < cutoff_ymd {
+                removed += 1;
+                continue;
+            }
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    if removed > 0 {
+        let _ = atomic_write(&qpath, kept.as_bytes());
+    }
+    removed
+}
+
+/// Removes ONLY expired archive artifacts inside `archive_dir` — never touches live tool folders.
+fn prune_expired(archive_dir: &Path, archive_cfg: &ArchiveConfig, offset_secs: i64, now: i64) -> usize {
+    let mut pruned = 0usize;
+    if archive_cfg.retention_days > 0 {
+        let cutoff = date_ymd(now - (archive_cfg.retention_days as i64) * DAY, offset_secs);
+        for sub in ["chats", "db-snapshots"] {
+            let dir = archive_dir.join(sub);
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = e.path();
+                if e.file_type().is_ok_and(|t| t.is_dir()) && is_ymd_dir(&name) && name.as_str() < cutoff.as_str() {
+                    if fs::remove_dir_all(&path).is_ok() {
+                        pruned += 1;
+                    }
+                } else if sub == "chats" && name.starts_with("archive-") && name.ends_with(".tar.gz") && name.len() == 22 {
+                    let ym = &name[8..15];
+                    if let Some(mend) = month_end_ymd(ym) {
+                        if mend.as_str() < cutoff.as_str() && fs::remove_file(&path).is_ok() {
+                            pruned += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut manifest = load_manifest(archive_dir);
+        let before = manifest.len();
+        manifest.retain(|_, entry| {
+            let d = entry.archive_rel.split('/').nth(1).unwrap_or("");
+            if is_ymd_dir(d) {
+                d >= cutoff.as_str()
+            } else {
+                true
+            }
+        });
+        if manifest.len() != before {
+            save_manifest(archive_dir, &manifest);
+        }
+    }
+
+    if archive_cfg.ledger_retention_days > 0 {
+        let lcut = date_ymd(now - (archive_cfg.ledger_retention_days as i64) * DAY, offset_secs);
+        let mut hourly = load_hourly(archive_dir);
+        let h_before = hourly.len();
+        hourly.retain(|_, r| r.local_date.as_str() >= lcut.as_str());
+        let mut sessions = load_sessions(archive_dir);
+        let s_before = sessions.len();
+        sessions.retain(|_, s| s.local_date.is_empty() || s.local_date.as_str() >= lcut.as_str());
+        let q_removed = prune_quota_history(archive_dir, &lcut);
+        let hs_removed = (h_before - hourly.len()) + (s_before - sessions.len());
+        if hs_removed > 0 {
+            let _ = save_hourly_and_daily(archive_dir, &hourly, &sessions, now);
+            save_sessions(archive_dir, &sessions);
+        }
+        pruned += hs_removed + q_removed;
+    }
+    pruned
+}
+
+pub fn run_prune_only(monitor: &MonitorConfig, archive_cfg: &ArchiveConfig, data_dir: &Path) -> usize {
+    if ARCHIVING.swap(true, Ordering::SeqCst) {
+        return 0;
+    }
+    let now = now_secs();
+    let offset_secs = (monitor.utc_offset_hours * HOUR as f64) as i64;
+    let archive_dir = resolve_archive_dir(archive_cfg, data_dir);
+    let pruned = prune_expired(&archive_dir, archive_cfg, offset_secs, now);
+    LAST_PRUNED_COUNT.store(pruned as i64, Ordering::Relaxed);
+    ARCHIVING.store(false, Ordering::SeqCst);
+    pruned
+}
+
+const _: () = assert!(b'-' == 45);
+
 fn infer_date_from_path_or_ts(path: &Path, first_ts: i64, mtime: i64, offset_secs: i64) -> String {
     let s = path.to_string_lossy();
     // Match `YYYY-MM-DD` in filename (DeepAI / Codex rollouts) first.
@@ -1159,8 +1324,14 @@ fn run_archive_inner(
     // Per-run aggregate of (utc_hour, account) so multiple files summing into one hour never lose counts.
     let mut run_hours: BTreeMap<(i64, String), HourRow> = BTreeMap::new();
     let copy_chats = archive_cfg.chat_mode != "metadata";
+    let chat_cutoff = (archive_cfg.retention_days > 0)
+        .then(|| date_ymd(now - (archive_cfg.retention_days as i64) * DAY, offset_secs));
 
     for &acc in &accounts {
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            stats.cancelled = true;
+            break;
+        }
         let root = PathBuf::from(expand_env(&acc.path));
         let acc_slug = sanitize_segment(&acc.label);
         let provider = acc.kind.as_str();
@@ -1321,6 +1492,10 @@ fn run_archive_inner(
         }
 
         for (fp, sid, raw_only) in files {
+            if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                stats.cancelled = true;
+                break;
+            }
             let Some((mt, sz)) = file_sig(&fp) else { continue };
             let mkey = format!("{provider}|{acc_slug}|{}", fp.to_string_lossy());
             let prev = manifest.get(&mkey);
@@ -1328,7 +1503,11 @@ fn run_archive_inner(
 
             // Always parse token counts for non-zst JSONL files if changed OR if hourly ledger is empty.
             let need_parse = !raw_only && (!unchanged || hourly.is_empty());
-            let need_copy = copy_chats && !unchanged;
+            let need_copy = copy_chats
+                && !unchanged
+                && chat_cutoff.as_deref().is_none_or(|cut| {
+                    infer_date_from_path_or_ts(&fp, 0, mt, offset_secs).as_str() >= cut
+                });
 
             // Always contribute cached per-file hours for unchanged files so multi-file hours sum accurately.
             if !need_parse && !need_copy {
@@ -1406,7 +1585,7 @@ fn run_archive_inner(
             };
 
             let mut out_bytes = prev.map(|e| e.out_bytes).unwrap_or(0);
-            if need_copy {
+            if need_copy && chat_cutoff.as_deref().is_none_or(|cut| date_bucket.as_str() >= cut) {
                 let dst = archive_dir.join(&rel);
                 if let Some(b) = stream_archive_file(
                     &fp,
@@ -1513,8 +1692,16 @@ fn run_archive_inner(
     stats.session_rows = sessions.len();
     save_sessions(&archive_dir, &sessions);
     save_manifest(&archive_dir, &manifest);
-    stats.months_compressed =
-        compress_closed_months(&archive_dir, archive_cfg.compress_after_days, offset_secs, now);
+    stats.months_compressed = if !stats.cancelled {
+        compress_closed_months(&archive_dir, archive_cfg.compress_after_days, offset_secs, now)
+    } else {
+        0
+    };
+    stats.pruned_items = if !stats.cancelled {
+        prune_expired(&archive_dir, archive_cfg, offset_secs, now)
+    } else {
+        0
+    };
     stats
 }
 
@@ -1527,9 +1714,12 @@ pub fn run_archive_now(
     if ARCHIVING.swap(true, Ordering::SeqCst) {
         return ArchiveStats::default();
     }
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     let stats = run_archive_inner(monitor, archive_cfg, data_dir);
     LAST_RUN_EPOCH.store(now_secs(), Ordering::Relaxed);
     LAST_FILES_WRITTEN.store(stats.files_archived as i64, Ordering::Relaxed);
+    LAST_PRUNED_COUNT.store(stats.pruned_items as i64, Ordering::Relaxed);
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     ARCHIVING.store(false, Ordering::SeqCst);
     stats
 }
@@ -1547,10 +1737,13 @@ pub fn spawn_archive(
     if ARCHIVING.swap(true, Ordering::SeqCst) {
         return;
     }
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     let _ = std::thread::spawn(move || {
         let stats = run_archive_inner(&monitor, &archive_cfg, &data_dir);
         LAST_RUN_EPOCH.store(now_secs(), Ordering::Relaxed);
         LAST_FILES_WRITTEN.store(stats.files_archived as i64, Ordering::Relaxed);
+        LAST_PRUNED_COUNT.store(stats.pruned_items as i64, Ordering::Relaxed);
+        CANCEL_REQUESTED.store(false, Ordering::SeqCst);
         ARCHIVING.store(false, Ordering::SeqCst);
     });
 }

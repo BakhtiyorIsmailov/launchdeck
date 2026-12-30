@@ -537,6 +537,31 @@ pub fn launch_item_safe(item: &ItemConfig) {
                 return;
             }
             if key == "archive_now" {
+                if crate::archive::is_running() {
+                    crate::archive::request_cancel();
+                } else {
+                    let job = RT.with(|c| {
+                        let guard = c.borrow();
+                        let rt = guard.as_ref()?;
+                        let dir = rt.state.config_path.parent()?.to_path_buf();
+                        Some((rt.state.config.monitor.clone(), rt.state.config.archive.clone(), dir))
+                    });
+                    if let Some((mon, ac, dir)) = job {
+                        crate::archive::spawn_archive(mon, ac, dir, true);
+                    }
+                }
+                RT.with(|c| {
+                    if let Some(rt) = c.borrow_mut().as_mut() {
+                        rt.state.rebuild_pages();
+                        rt.state.rebuild_displayed();
+                    }
+                });
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return;
+            }
+            if key == "archive_prune" {
                 let job = RT.with(|c| {
                     let guard = c.borrow();
                     let rt = guard.as_ref()?;
@@ -544,7 +569,9 @@ pub fn launch_item_safe(item: &ItemConfig) {
                     Some((rt.state.config.monitor.clone(), rt.state.config.archive.clone(), dir))
                 });
                 if let Some((mon, ac, dir)) = job {
-                    crate::archive::spawn_archive(mon, ac, dir, true);
+                    let _ = std::thread::spawn(move || {
+                        let _ = crate::archive::run_prune_only(&mon, &ac, &dir);
+                    });
                 }
                 return;
             }
@@ -581,6 +608,66 @@ pub fn launch_item_safe(item: &ItemConfig) {
                         "raw" => "metadata".to_string(),
                         _ => "compact".to_string(),
                     };
+                    let _ = save_config(&rt.state.config_path, &rt.state.config);
+                    rt.state.rebuild_pages();
+                    rt.state.rebuild_displayed();
+                    return Some(Theme::from_name(&rt.state.config.general.theme));
+                }
+                if matches!(
+                    key,
+                    "archive_retention_days"
+                        | "archive_ledger_days"
+                        | "archive_interval_mins"
+                        | "archive_compress_days"
+                        | "archive_full_ag"
+                ) {
+                    match key {
+                        "archive_retention_days" => {
+                            arch_cfg.retention_days = match arch_cfg.retention_days {
+                                0 => 30,
+                                30 => 90,
+                                90 => 180,
+                                180 => 365,
+                                365 => 730,
+                                730 => 1825,
+                                _ => 0,
+                            };
+                        }
+                        "archive_ledger_days" => {
+                            arch_cfg.ledger_retention_days = match arch_cfg.ledger_retention_days {
+                                0 => 90,
+                                90 => 180,
+                                180 => 365,
+                                365 => 730,
+                                730 => 1825,
+                                _ => 0,
+                            };
+                        }
+                        "archive_interval_mins" => {
+                            arch_cfg.interval_mins = match arch_cfg.interval_mins {
+                                5 => 15,
+                                15 => 30,
+                                30 => 60,
+                                60 => 360,
+                                360 => 1440,
+                                _ => 5,
+                            };
+                        }
+                        "archive_compress_days" => {
+                            arch_cfg.compress_after_days = match arch_cfg.compress_after_days {
+                                0 => 7,
+                                7 => 30,
+                                30 => 90,
+                                90 => 180,
+                                180 => 365,
+                                _ => 0,
+                            };
+                        }
+                        "archive_full_ag" => {
+                            arch_cfg.include_full_transcripts = !arch_cfg.include_full_transcripts;
+                        }
+                        _ => {}
+                    }
                     let _ = save_config(&rt.state.config_path, &rt.state.config);
                     rt.state.rebuild_pages();
                     rt.state.rebuild_displayed();
