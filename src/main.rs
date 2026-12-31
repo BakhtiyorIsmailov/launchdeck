@@ -405,6 +405,16 @@ fn main() {
             });
             crate::notify::set_notify_enabled(enabled);
             crate::notify::start_ai_watcher(hwnd_raw, accounts);
+            crate::archive::set_notify_hwnd(hwnd_raw);
+            let arch_warm = RT.with(|c| {
+                let guard = c.borrow();
+                let rt = guard.as_ref()?;
+                let dir = rt.state.config_path.parent()?;
+                Some(crate::archive::resolve_archive_dir(&rt.state.config.archive, dir))
+            });
+            if let Some(ad) = arch_warm {
+                crate::archive::warm_archive_size_async(ad);
+            }
         }
         let start_hidden = std::env::args().any(|a| a == "--hidden" || a == "--minimized");
         if !start_hidden {

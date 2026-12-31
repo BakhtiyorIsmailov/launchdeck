@@ -677,6 +677,11 @@ impl Renderer {
                 self.draw_line(cx - 4.2, cy + 5.8, cx - 0.6, cy + 3.6, c, 1.4);
                 self.draw_line(cx - 2.8, cy - 0.8, cx + 2.8, cy - 0.8, c, 1.2);
             }
+            "chart" => {
+                self.fill_round(RectF::new(cx - 5.6, cy + 0.2, 2.8, 5.2), 0.9, c);
+                self.fill_round(RectF::new(cx - 1.4, cy - 5.4, 2.8, 10.8), 0.9, c);
+                self.fill_round(RectF::new(cx + 2.8, cy - 2.2, 2.8, 7.6), 0.9, c);
+            }
             "doc" => {
                 self.stroke_round(RectF::new(cx - 4.8, cy - 5.8, 9.6, 11.6), 1.6, c, 1.4);
                 self.draw_line(cx - 2.5, cy - 2.0, cx + 2.5, cy - 2.0, c, 1.2);
@@ -1084,6 +1089,241 @@ impl Renderer {
                 RectF::new(bar_x + bar_w + 8.0, *y, value_w, 15.0),
                 status_text_color(theme, bar.bar_kind),
             );
+        }
+    }
+
+    fn render_history_analytics(&self, state: &AppState, theme: &Theme, cr: RectF, sy: f32) {
+        let shift = |r: RectF| RectF::new(r.x, cr.y + r.y - sy, r.w, r.h);
+        let vis = |r: RectF| r.bottom() >= cr.y && r.y <= cr.bottom();
+        let accent = rgb(16, 185, 129); // emerald
+
+        // 1. Period selector pills
+        for &(days, raw_r) in &state.layout.history_period_rects {
+            let r = shift(raw_r);
+            if !vis(r) { continue; }
+            let sel = state.history_period_days == days;
+            let hov = state.hover == HitTarget::HistoryPeriod(days);
+            let fill = if sel {
+                with_alpha(accent, if theme.is_light { 0.22 } else { 0.26 })
+            } else if hov {
+                theme.card_hover
+            } else {
+                theme.card_bg
+            };
+            self.fill_round(r, 6.0, fill);
+            self.stroke_round(r, 6.0, if sel { accent } else if hov { theme.card_border_hover } else { theme.card_border }, if sel { 1.3 } else { 1.0 });
+            let lbl = match days {
+                7 => "7D",
+                30 => "30D",
+                90 => "90D",
+                365 => "1Y",
+                _ => "All",
+            };
+            self.draw_text(lbl, &self.fmt_btn, r, if sel || hov { theme.text_primary } else { theme.text_secondary });
+        }
+
+        let Some(a) = &state.analytics else {
+            let k0 = shift(state.layout.history_kpi_rects[0]);
+            if vis(k0) {
+                self.draw_text("No archive data yet — click Archive Now below.", &self.fmt_card_sub, RectF::new(k0.x, k0.y, cr.w - 36.0, 24.0), theme.text_muted);
+            }
+            return;
+        };
+
+        // 2. 4 KPI cards
+        let avg_u = a
+            .avg_unused_pct
+            .map(|v| format!("avg {v:.0}% unused"))
+            .unwrap_or_else(|| "collecting baseline".to_string());
+        let size_s = if a.archive_mb >= 1024.0 {
+            format!("{:.2} GB", a.archive_mb / 1024.0)
+        } else if a.archive_mb > 0.0 {
+            format!("{:.0} MB", a.archive_mb)
+        } else {
+            "—".to_string()
+        };
+        let keep_s = format!("Keep: {}", crate::archive::fmt_retention_label(state.config.archive.retention_days));
+        let kpis = [
+            ("TOTAL TOKENS", fmt_tokens(a.total_tokens), format!("{} active", fmt_tokens(a.active_tokens)), accent),
+            ("CHATS / SESSIONS", format!("{}", a.total_chats), format!("{} active days", a.active_days), rgb(56, 189, 248)),
+            ("QUOTA SNAPSHOTS", format!("{}", a.quota_snapshots), avg_u, rgb(245, 158, 11)),
+            ("ARCHIVE SIZE", size_s, keep_s, rgb(167, 139, 250)),
+        ];
+        for (i, (lbl, val, sub, col)) in kpis.iter().enumerate() {
+            let r = shift(state.layout.history_kpi_rects[i]);
+            if !vis(r) { continue; }
+            self.fill_round(r, 8.0, theme.card_bg);
+            self.stroke_round(r, 8.0, theme.card_border, 1.0);
+            self.fill_round(RectF::new(r.x + 10.0, r.y + 1.0, (r.w - 20.0).max(8.0), 1.4), 0.7, with_alpha(*col, 0.75));
+            self.draw_text(lbl, &self.fmt_footer, RectF::new(r.x + 10.0, r.y + 5.0, r.w - 20.0, 14.0), theme.text_muted);
+            self.draw_text_tnum(val, &self.fmt_card_title, RectF::new(r.x + 10.0, r.y + 19.0, r.w - 20.0, 22.0), theme.text_primary);
+            self.draw_text_tnum(sub, &self.fmt_card_sub, RectF::new(r.x + 10.0, r.y + 39.0, r.w - 20.0, 16.0), theme.text_secondary);
+        }
+
+        // 3. Daily Token Burn vertical bar chart
+        if let Some(raw_dr) = state.layout.history_daily_rect {
+            let dr = shift(raw_dr);
+            if vis(dr) {
+                self.fill_round(dr, 8.0, theme.card_bg);
+                self.stroke_round(dr, 8.0, theme.card_border, 1.0);
+                let hov_day = match state.hover {
+                    HitTarget::HistoryDay(i) => a.days.get(i),
+                    _ => None,
+                };
+                let right_txt = if let Some(d) = hov_day {
+                    format!("{}  ·  {} total  ·  {} active  ·  {} chats", d.date, fmt_tokens(d.total_tokens), fmt_tokens(d.active_tokens), d.chats)
+                } else {
+                    let peak = a.days.iter().map(|d| d.total_tokens).fold(0.0, f64::max);
+                    format!("Peak: {}  ·  {} days shown", fmt_tokens(peak), a.days.len())
+                };
+                self.draw_text("DAILY TOKEN BURN", &self.fmt_footer, RectF::new(dr.x + 12.0, dr.y + 7.0, 160.0, 16.0), theme.text_muted);
+                self.draw_text_tnum(&right_txt, &self.fmt_footer, RectF::new(dr.x + 180.0, dr.y + 7.0, dr.w - 194.0, 16.0), if hov_day.is_some() { theme.text_primary } else { theme.text_secondary });
+
+                let peak = a.days.iter().map(|d| d.total_tokens).fold(1.0, f64::max);
+                for &(i, raw_br) in &state.layout.history_daily_bars {
+                    let Some(d) = a.days.get(i) else { continue };
+                    let br = shift(raw_br);
+                    let is_hov = state.hover == HitTarget::HistoryDay(i);
+                    let frac = (d.total_tokens / peak).clamp(0.04, 1.0) as f32;
+                    let bh = (br.h * frac).max(3.0);
+                    let by = br.bottom() - bh;
+                    let col = if is_hov { rgb(56, 189, 248) } else { with_alpha(accent, if theme.is_light { 0.85 } else { 0.78 }) };
+                    self.fill_round(RectF::new(br.x, br.y, br.w, br.h), 3.0, with_alpha(theme.text_muted, 0.06));
+                    self.fill_round(RectF::new(br.x, by, br.w, bh), 3.0, col);
+                }
+                if let (Some(first), Some(last)) = (a.days.first(), a.days.last()) {
+                    self.draw_text_tnum(&first.date, &self.fmt_footer, RectF::new(dr.x + 12.0, dr.bottom() - 18.0, 100.0, 14.0), theme.text_muted);
+                    self.draw_text_tnum(&last.date, &self.fmt_footer, RectF::new(dr.right() - 88.0, dr.bottom() - 18.0, 78.0, 14.0), theme.text_muted);
+                }
+            }
+        }
+
+        // 4. Peak Local Hours (24 bars)
+        if let Some(raw_hr) = state.layout.history_hours_rect {
+            let hr = shift(raw_hr);
+            if vis(hr) {
+                self.fill_round(hr, 8.0, theme.card_bg);
+                self.stroke_round(hr, 8.0, theme.card_border, 1.0);
+                let hov_h = match state.hover {
+                    HitTarget::HistoryHour(h) if h < 24 => Some(h),
+                    _ => None,
+                };
+                let title = if let Some(h) = hov_h {
+                    format!("{h:02}:00  ·  {}", fmt_tokens(a.hours[h]))
+                } else {
+                    "PEAK LOCAL HOURS (00–23)".to_string()
+                };
+                self.draw_text_tnum(&title, &self.fmt_footer, RectF::new(hr.x + 12.0, hr.y + 7.0, hr.w - 24.0, 16.0), if hov_h.is_some() { theme.text_primary } else { theme.text_muted });
+                let peak = a.hours.iter().copied().fold(1.0, f64::max);
+                for &(h, raw_br) in &state.layout.history_hour_bars {
+                    let br = shift(raw_br);
+                    let is_hov = hov_h == Some(h);
+                    let val = a.hours[h];
+                    let bw = (br.w - 2.0).max(3.0);
+                    let bx = br.x + 1.0;
+                    if val > 0.0 {
+                        let bh = (br.h * (val / peak).clamp(0.05, 1.0) as f32).max(3.0);
+                        let col = if is_hov { rgb(245, 158, 11) } else { with_alpha(rgb(56, 189, 248), if val >= peak * 0.7 { 0.92 } else { 0.58 }) };
+                        self.fill_round(RectF::new(bx, br.bottom() - bh, bw, bh), 2.5, col);
+                    } else {
+                        self.fill_round(RectF::new(bx, br.bottom() - 2.0, bw, 2.0), 1.0, with_alpha(theme.text_muted, 0.2));
+                    }
+                }
+                self.draw_text_tnum("00", &self.fmt_footer, RectF::new(hr.x + 12.0, hr.bottom() - 18.0, 28.0, 14.0), theme.text_muted);
+                self.draw_text_tnum("12", &self.fmt_footer, RectF::new(hr.x + hr.w * 0.5 - 10.0, hr.bottom() - 18.0, 28.0, 14.0), theme.text_muted);
+                self.draw_text_tnum("23", &self.fmt_footer, RectF::new(hr.right() - 28.0, hr.bottom() - 18.0, 22.0, 14.0), theme.text_muted);
+            }
+        }
+
+        // 5. Usage by Account
+        if let Some(raw_ar) = state.layout.history_accounts_rect {
+            let ar = shift(raw_ar);
+            if vis(ar) {
+                self.fill_round(ar, 8.0, theme.card_bg);
+                self.stroke_round(ar, 8.0, theme.card_border, 1.0);
+                self.draw_text("USAGE BY ACCOUNT", &self.fmt_footer, RectF::new(ar.x + 12.0, ar.y + 7.0, ar.w - 24.0, 16.0), theme.text_muted);
+                let max_t = a.accounts.first().map(|x| x.total_tokens).unwrap_or(1.0).max(1.0);
+                for (i, acc) in a.accounts.iter().take(6).enumerate() {
+                    let ry = ar.y + 27.0 + (i as f32) * 20.5;
+                    let col = match acc.provider.as_str() {
+                        "claude" => rgb(217, 119, 87),
+                        "codex" => rgb(16, 163, 127),
+                        "antigravity" => rgb(124, 92, 255),
+                        "deepai" => rgb(6, 182, 212),
+                        _ => rgb(148, 163, 184),
+                    };
+                    let lbl_w = 104.0;
+                    let val_w = 78.0;
+                    let bar_x = ar.x + 12.0 + lbl_w;
+                    let bar_w = (ar.w - 24.0 - lbl_w - val_w).max(40.0);
+                    self.draw_text(&acc.account, &self.fmt_footer, RectF::new(ar.x + 12.0, ry, lbl_w - 4.0, 16.0), theme.text_primary);
+                    self.fill_round(RectF::new(bar_x, ry + 5.0, bar_w, 6.0), 3.0, with_alpha(theme.text_muted, 0.16));
+                    let fill_w = (bar_w * (acc.total_tokens / max_t).clamp(0.03, 1.0) as f32).max(4.0);
+                    self.fill_round(RectF::new(bar_x, ry + 5.0, fill_w, 6.0), 3.0, col);
+                    self.draw_text_tnum(
+                        &format!("{} · {}", fmt_tokens(acc.total_tokens), acc.chats),
+                        &self.fmt_footer,
+                        RectF::new(bar_x + bar_w + 6.0, ry, val_w, 16.0),
+                        theme.text_secondary,
+                    );
+                }
+            }
+        }
+
+        // 6. Top Workspaces
+        if let Some(raw_wr) = state.layout.history_workspaces_rect {
+            let wr = shift(raw_wr);
+            if vis(wr) {
+                self.fill_round(wr, 8.0, theme.card_bg);
+                self.stroke_round(wr, 8.0, theme.card_border, 1.0);
+                self.draw_text("TOP WORKSPACES", &self.fmt_footer, RectF::new(wr.x + 12.0, wr.y + 7.0, wr.w - 24.0, 16.0), theme.text_muted);
+                let max_t = a.workspaces.first().map(|x| x.total_tokens).unwrap_or(1.0).max(1.0);
+                for (i, ws) in a.workspaces.iter().take(5).enumerate() {
+                    let ry = wr.y + 27.0 + (i as f32) * 22.0;
+                    let lbl_w = 128.0;
+                    let val_w = 64.0;
+                    let bar_x = wr.x + 12.0 + lbl_w;
+                    let bar_w = (wr.w - 24.0 - lbl_w - val_w).max(36.0);
+                    self.draw_text(&ws.name, &self.fmt_footer, RectF::new(wr.x + 12.0, ry, lbl_w - 6.0, 16.0), theme.text_primary);
+                    self.fill_round(RectF::new(bar_x, ry + 5.0, bar_w, 6.0), 3.0, with_alpha(theme.text_muted, 0.16));
+                    let fill_w = (bar_w * (ws.total_tokens / max_t).clamp(0.03, 1.0) as f32).max(4.0);
+                    self.fill_round(RectF::new(bar_x, ry + 5.0, fill_w, 6.0), 3.0, rgb(167, 139, 250));
+                    self.draw_text_tnum(&fmt_tokens(ws.total_tokens), &self.fmt_footer, RectF::new(bar_x + bar_w + 6.0, ry, val_w, 16.0), theme.text_secondary);
+                }
+            }
+        }
+
+        // 7. Quota Reset History
+        if let Some(raw_qr) = state.layout.history_resets_rect {
+            let qr = shift(raw_qr);
+            if vis(qr) {
+                self.fill_round(qr, 8.0, theme.card_bg);
+                self.stroke_round(qr, 8.0, theme.card_border, 1.0);
+                self.draw_text("QUOTA RESET HISTORY", &self.fmt_footer, RectF::new(qr.x + 12.0, qr.y + 7.0, qr.w - 24.0, 16.0), theme.text_muted);
+                if a.resets.is_empty() {
+                    self.draw_text(
+                        &format!("Collecting baseline ({} snapshots saved).\nReset waste appears after the next reset.", a.quota_snapshots),
+                        &self.fmt_card_sub,
+                        RectF::new(qr.x + 12.0, qr.y + 38.0, qr.w - 24.0, 56.0),
+                        theme.text_secondary,
+                    );
+                } else {
+                    for (i, ev) in a.resets.iter().take(5).enumerate() {
+                        let ry = qr.y + 27.0 + (i as f32) * 22.0;
+                        let pool = if ev.pool.is_empty() { String::new() } else { format!(" {}", ev.pool) };
+                        let left_s = format!("{} {}{}", ev.account, ev.window.to_ascii_uppercase(), pool);
+                        let date_s = ev.local_iso.get(..10).unwrap_or(&ev.local_iso);
+                        let col = if ev.unused_pct >= 30.0 { rgb(245, 158, 11) } else { accent };
+                        self.draw_text(&left_s, &self.fmt_footer, RectF::new(qr.x + 12.0, ry, qr.w - 134.0, 16.0), theme.text_primary);
+                        self.draw_text_tnum(
+                            &format!("{date_s} · {:.0}% left", ev.unused_pct),
+                            &self.fmt_footer,
+                            RectF::new(qr.right() - 122.0, ry, 112.0, 16.0),
+                            col,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1567,6 +1807,9 @@ impl Renderer {
                     }
                 }
             }
+            if state.layout.history_active {
+                self.render_history_analytics(state, &theme, cr, sy);
+            }
             for sec in &state.layout.sections {
                 let y = cr.y + sec.y - sy;
                 if y + 28.0 < cr.y || y > cr.bottom() {
@@ -1754,7 +1997,7 @@ impl Renderer {
             let label = match btn {
                 FooterButton::Files => "Files",
                 FooterButton::Terminal => "Terminal",
-                FooterButton::Settings => "Settings",
+                FooterButton::Settings => "Windows",
                 FooterButton::Lock => "Lock",
             };
             self.draw_text(

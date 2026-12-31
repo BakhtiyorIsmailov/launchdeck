@@ -36,6 +36,7 @@ pub const WM_USAGE_UPDATED: u32 = WM_USER + 11;
 pub const WM_WEATHER_UPDATED: u32 = WM_USER + 12;
 pub const WM_NEWS_UPDATED: u32 = WM_USER + 13;
 pub const WM_AI_FINISHED: u32 = WM_USER + 14;
+pub const WM_ARCHIVE_UPDATED: u32 = WM_USER + 15;
 pub const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 pub const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 pub const WM_LBUTTONDBLCLK_MSG: u32 = 0x0203;

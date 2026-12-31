@@ -34,6 +34,288 @@ static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_RUN_EPOCH: AtomicI64 = AtomicI64::new(0);
 static LAST_FILES_WRITTEN: AtomicI64 = AtomicI64::new(0);
 static LAST_PRUNED_COUNT: AtomicI64 = AtomicI64::new(0);
+static LAST_ARCHIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NOTIFY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[derive(Clone, Debug, Default)]
+pub struct AccountAgg {
+    pub account: String,
+    pub provider: String,
+    pub total_tokens: f64,
+    pub active_tokens: f64,
+    pub cached_tokens: f64,
+    pub chats: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DayPoint {
+    pub date: String,
+    pub total_tokens: f64,
+    pub active_tokens: f64,
+    pub chats: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceAgg {
+    pub name: String,
+    pub total_tokens: f64,
+    pub chats: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuotaResetEvent {
+    pub account: String,
+    pub window: String,
+    pub pool: String,
+    pub local_iso: String,
+    pub unused_pct: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveAnalytics {
+    pub period_days: usize,
+    pub total_tokens: f64,
+    pub active_tokens: f64,
+    pub cached_tokens: f64,
+    pub total_chats: usize,
+    pub active_days: usize,
+    pub quota_snapshots: usize,
+    pub avg_unused_pct: Option<f64>,
+    pub archive_mb: f64,
+    pub days: Vec<DayPoint>,
+    pub hours: [f64; 24],
+    pub accounts: Vec<AccountAgg>,
+    pub workspaces: Vec<WorkspaceAgg>,
+    pub resets: Vec<QuotaResetEvent>,
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn url_decode_ws(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    let mut sum = 0u64;
+    for e in entries.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_symlink() {
+            continue;
+        }
+        if t.is_dir() {
+            sum += dir_size_bytes(&e.path());
+        } else if let Ok(m) = e.metadata() {
+            sum += m.len();
+        }
+    }
+    sum
+}
+
+pub fn warm_archive_size_async(archive_dir: PathBuf) {
+    let _ = std::thread::spawn(move || {
+        let sz = dir_size_bytes(&archive_dir);
+        LAST_ARCHIVE_BYTES.store(sz, Ordering::Relaxed);
+        post_archive_updated();
+    });
+}
+
+pub fn load_analytics(archive_dir: &Path, period_days: usize, offset_secs: i64) -> ArchiveAnalytics {
+    let now = now_secs();
+    let cutoff = if period_days > 0 {
+        Some(date_ymd(now - ((period_days as i64 - 1).max(0)) * DAY, offset_secs))
+    } else {
+        None
+    };
+    let in_period = |d: &str| cutoff.as_deref().is_none_or(|c| d >= c);
+
+    let mut out = ArchiveAnalytics {
+        period_days,
+        archive_mb: LAST_ARCHIVE_BYTES.load(Ordering::Relaxed) as f64 / 1_048_576.0,
+        ..Default::default()
+    };
+
+    // 1. Daily tokens + accounts
+    let mut day_map: BTreeMap<String, DayPoint> = BTreeMap::new();
+    let mut acc_map: HashMap<String, AccountAgg> = HashMap::new();
+    if let Ok(body) = fs::read_to_string(archive_dir.join(DAILY_FILE)) {
+        for line in body.lines().skip(1) {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 9 || !in_period(f[0]) {
+                continue;
+            }
+            let inp = f[3].parse::<f64>().unwrap_or(0.0);
+            let outp = f[4].parse::<f64>().unwrap_or(0.0);
+            let cac = f[5].parse::<f64>().unwrap_or(0.0);
+            let tot = f[6].parse::<f64>().unwrap_or(0.0);
+            let act = f[7].parse::<f64>().unwrap_or(inp + outp);
+            let chats = f[8].parse::<usize>().unwrap_or(0);
+            out.total_tokens += tot;
+            out.active_tokens += act;
+            out.cached_tokens += cac;
+            out.total_chats += chats;
+
+            let dp = day_map.entry(f[0].to_string()).or_insert_with(|| DayPoint {
+                date: f[0].to_string(),
+                ..Default::default()
+            });
+            dp.total_tokens += tot;
+            dp.active_tokens += act;
+            dp.chats += chats;
+
+            let aa = acc_map.entry(f[1].to_string()).or_insert_with(|| AccountAgg {
+                account: f[1].to_string(),
+                provider: f[2].to_string(),
+                ..Default::default()
+            });
+            aa.total_tokens += tot;
+            aa.active_tokens += act;
+            aa.cached_tokens += cac;
+            aa.chats += chats;
+        }
+    }
+    out.active_days = day_map.len();
+    let all_days: Vec<DayPoint> = day_map.into_values().collect();
+    let take_n = match period_days {
+        7 => 7,
+        30 => 30,
+        _ => 30,
+    };
+    let start_i = all_days.len().saturating_sub(take_n);
+    out.days = all_days[start_i..].to_vec();
+    let mut accs: Vec<AccountAgg> = acc_map.into_values().collect();
+    accs.sort_by(|a, b| b.total_tokens.total_cmp(&a.total_tokens));
+    out.accounts = accs;
+
+    // 2. Local hourly distribution
+    if let Ok(body) = fs::read_to_string(archive_dir.join(HOURLY_FILE)) {
+        for line in body.lines().skip(1) {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 6 || !in_period(f[1]) {
+                continue;
+            }
+            if let Ok(hr) = f[2].parse::<usize>() {
+                if hr < 24 {
+                    out.hours[hr] += f[5].parse::<f64>().unwrap_or(0.0);
+                }
+            }
+        }
+    }
+
+    // 3. Workspaces (URL-decoded so `HOUSEHOLD%20CONSUMPTION` merges with `HOUSEHOLD CONSUMPTION`)
+    let mut ws_map: HashMap<String, WorkspaceAgg> = HashMap::new();
+    if let Ok(body) = fs::read_to_string(archive_dir.join(SESSIONS_FILE)) {
+        for line in body.lines().skip(1) {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 10 || !in_period(f[1]) {
+                continue;
+            }
+            let raw_ws = f[5].trim();
+            let decoded = if raw_ws.is_empty() {
+                "(unknown)".to_string()
+            } else {
+                url_decode_ws(raw_ws)
+            };
+            let tot = f[8].parse::<f64>().unwrap_or(0.0);
+            let ws = ws_map.entry(decoded.to_ascii_lowercase()).or_insert_with(|| WorkspaceAgg {
+                name: decoded,
+                ..Default::default()
+            });
+            ws.total_tokens += tot;
+            ws.chats += 1;
+        }
+    }
+    let mut workspaces: Vec<WorkspaceAgg> = ws_map.into_values().collect();
+    workspaces.sort_by(|a, b| b.total_tokens.total_cmp(&a.total_tokens));
+    workspaces.truncate(6);
+    out.workspaces = workspaces;
+
+    // 4. Quota snapshots & reset waste events
+    let mut q_groups: BTreeMap<(String, String, String), Vec<(i64, String, f64, i64)>> = BTreeMap::new();
+    if let Ok(body) = fs::read_to_string(archive_dir.join(QUOTA_FILE)) {
+        for line in body.lines().skip(1) {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 9 {
+                continue;
+            }
+            if f[1].len() >= 10 && !in_period(&f[1][..10]) {
+                continue;
+            }
+            let cap = f[0].parse::<i64>().unwrap_or(0);
+            let left = f[7].parse::<f64>().unwrap_or(0.0);
+            let rst = f[8].parse::<i64>().unwrap_or(0);
+            out.quota_snapshots += 1;
+            q_groups
+                .entry((f[2].to_string(), f[5].to_string(), f[4].to_string()))
+                .or_default()
+                .push((cap, f[1].to_string(), left, rst));
+        }
+    }
+    let mut resets = Vec::new();
+    for ((acc, win, pool), mut rows) in q_groups {
+        rows.sort_by_key(|r| r.0);
+        for w in rows.windows(2) {
+            let pr = w[0].3;
+            let cr = w[1].3;
+            if pr > 0 && cr > pr {
+                resets.push(QuotaResetEvent {
+                    account: acc.clone(),
+                    window: win.clone(),
+                    pool: pool.clone(),
+                    local_iso: w[0].1.clone(),
+                    unused_pct: w[0].2,
+                });
+            }
+        }
+    }
+    resets.sort_by(|a, b| b.local_iso.cmp(&a.local_iso));
+    if !resets.is_empty() {
+        let sum: f64 = resets.iter().map(|r| r.unused_pct).sum();
+        out.avg_unused_pct = Some(sum / resets.len() as f64);
+    }
+    resets.truncate(6);
+    out.resets = resets;
+    out
+}
+
+pub fn set_notify_hwnd(hwnd_raw: isize) {
+    NOTIFY_HWND.store(hwnd_raw, Ordering::Relaxed);
+}
+
+fn post_archive_updated() {
+    let raw = NOTIFY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                windows::Win32::Foundation::HWND(raw as *mut _),
+                crate::win_shell::WM_ARCHIVE_UPDATED,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ArchiveStats {
@@ -1261,7 +1543,9 @@ pub fn run_prune_only(monitor: &MonitorConfig, archive_cfg: &ArchiveConfig, data
     let archive_dir = resolve_archive_dir(archive_cfg, data_dir);
     let pruned = prune_expired(&archive_dir, archive_cfg, offset_secs, now);
     LAST_PRUNED_COUNT.store(pruned as i64, Ordering::Relaxed);
+    LAST_ARCHIVE_BYTES.store(dir_size_bytes(&archive_dir), Ordering::Relaxed);
     ARCHIVING.store(false, Ordering::SeqCst);
+    post_archive_updated();
     pruned
 }
 
@@ -1702,6 +1986,7 @@ fn run_archive_inner(
     } else {
         0
     };
+    LAST_ARCHIVE_BYTES.store(dir_size_bytes(&archive_dir), Ordering::Relaxed);
     stats
 }
 
@@ -1745,5 +2030,6 @@ pub fn spawn_archive(
         LAST_PRUNED_COUNT.store(stats.pruned_items as i64, Ordering::Relaxed);
         CANCEL_REQUESTED.store(false, Ordering::SeqCst);
         ARCHIVING.store(false, Ordering::SeqCst);
+        post_archive_updated();
     });
 }

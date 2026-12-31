@@ -21,7 +21,8 @@ use crate::win_shell::{
     apply_dwm_chrome, get_monitor_dpi_scale, handle_display_change, handle_session_end,
     monitor_count, register_configured_hotkey, register_tray_icon, remove_tray_icon,
     resolve_monitor_work_area, show_tray_notification, trim_working_set, HOTKEY_ID,
-    NIN_BALLOONUSERCLICK, SPI_SETWORKAREA_ID, WM_AI_FINISHED, WM_CAPTURECHANGED_MSG,
+    NIN_BALLOONUSERCLICK, SPI_SETWORKAREA_ID, WM_AI_FINISHED, WM_ARCHIVE_UPDATED,
+    WM_CAPTURECHANGED_MSG,
     WM_CLIPBOARDUPDATE_MSG, WM_DROPFILES_MSG, WM_LBUTTONDBLCLK_MSG, WM_MOUSELEAVE_MSG,
     WM_NEWS_UPDATED, WM_TRAYICON, WM_USAGE_UPDATED, WM_WEATHER_UPDATED,
 };
@@ -520,7 +521,49 @@ pub fn launch_item_safe(item: &ItemConfig) {
             }
             return;
         }
+        if let Some(page_id) = rest.strip_prefix("nav:") {
+            RT.with(|c| {
+                if let Some(rt) = c.borrow_mut().as_mut() {
+                    if let Some(idx) = rt.state.pages.iter().position(|p| p.id == page_id) {
+                        rt.state.set_page(idx);
+                        if page_id == "__history__" {
+                            if let Some(dir) = rt.state.config_path.parent() {
+                                let ad = crate::archive::resolve_archive_dir(&rt.state.config.archive, dir);
+                                let off = (rt.state.config.monitor.utc_offset_hours * 3600.0) as i64;
+                                rt.state.analytics = Some(crate::archive::load_analytics(&ad, rt.state.history_period_days, off));
+                                rt.state.recompute_layout();
+                            }
+                        }
+                    }
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        }
         if let Some(key) = rest.strip_prefix("cfg:") {
+            if let Some(page_id) = key.strip_prefix("nav:") {
+                RT.with(|c| {
+                    if let Some(rt) = c.borrow_mut().as_mut() {
+                        if let Some(idx) = rt.state.pages.iter().position(|p| p.id == page_id) {
+                            rt.state.set_page(idx);
+                            if page_id == "__history__" {
+                                if let Some(dir) = rt.state.config_path.parent() {
+                                    let ad = crate::archive::resolve_archive_dir(&rt.state.config.archive, dir);
+                                    let off = (rt.state.config.monitor.utc_offset_hours * 3600.0) as i64;
+                                    rt.state.analytics = Some(crate::archive::load_analytics(&ad, rt.state.history_period_days, off));
+                                    rt.state.recompute_layout();
+                                }
+                            }
+                        }
+                    }
+                });
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return;
+            }
             if key == "edit_config" {
                 let p = RT.with(|c| c.borrow().as_ref().map(|r| r.state.config_path.clone()));
                 if let Some(path) = p {
@@ -597,7 +640,10 @@ pub fn launch_item_safe(item: &ItemConfig) {
                 let arch_cfg = &mut rt.state.config.archive;
                 if key == "archive_enabled" {
                     arch_cfg.enabled = !arch_cfg.enabled;
-                    let _ = save_config(&rt.state.config_path, &rt.state.config);
+                    match save_config(&rt.state.config_path, &rt.state.config) {
+                        Ok(()) => rt.state.status_error = None,
+                        Err(e) => rt.state.status_error = Some(e),
+                    }
                     rt.state.rebuild_pages();
                     rt.state.rebuild_displayed();
                     return Some(Theme::from_name(&rt.state.config.general.theme));
@@ -608,7 +654,10 @@ pub fn launch_item_safe(item: &ItemConfig) {
                         "raw" => "metadata".to_string(),
                         _ => "compact".to_string(),
                     };
-                    let _ = save_config(&rt.state.config_path, &rt.state.config);
+                    match save_config(&rt.state.config_path, &rt.state.config) {
+                        Ok(()) => rt.state.status_error = None,
+                        Err(e) => rt.state.status_error = Some(e),
+                    }
                     rt.state.rebuild_pages();
                     rt.state.rebuild_displayed();
                     return Some(Theme::from_name(&rt.state.config.general.theme));
@@ -668,7 +717,10 @@ pub fn launch_item_safe(item: &ItemConfig) {
                         }
                         _ => {}
                     }
-                    let _ = save_config(&rt.state.config_path, &rt.state.config);
+                    match save_config(&rt.state.config_path, &rt.state.config) {
+                        Ok(()) => rt.state.status_error = None,
+                        Err(e) => rt.state.status_error = Some(e),
+                    }
                     rt.state.rebuild_pages();
                     rt.state.rebuild_displayed();
                     return Some(Theme::from_name(&rt.state.config.general.theme));
@@ -754,7 +806,10 @@ pub fn launch_item_safe(item: &ItemConfig) {
                     }
                     _ => {}
                 }
-                let _ = save_config(&rt.state.config_path, &rt.state.config);
+                match save_config(&rt.state.config_path, &rt.state.config) {
+                    Ok(()) => rt.state.status_error = None,
+                    Err(e) => rt.state.status_error = Some(e),
+                }
                 rt.state.clipboard.sync_listener(rt.panel_hwnd, rt.state.config.general.clipboard_history);
                 if need_rescan {
                     rt.state.all_apps = if rt.state.config.general.scan_start_menu {
@@ -929,6 +984,26 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 if is_island {
                     position_edge_safe();
                 }
+            }
+            LRESULT(0)
+        }
+        WM_ARCHIVE_UPDATED => {
+            let redraw = RT.with(|c| {
+                let mut guard = c.borrow_mut();
+                let rt = guard.as_mut()?;
+                if rt.state.active_page_id() == "__history__" {
+                    if let Some(dir) = rt.state.config_path.parent() {
+                        let ad = crate::archive::resolve_archive_dir(&rt.state.config.archive, dir);
+                        let off = (rt.state.config.monitor.utc_offset_hours * 3600.0) as i64;
+                        rt.state.analytics = Some(crate::archive::load_analytics(&ad, rt.state.history_period_days, off));
+                    }
+                }
+                rt.state.rebuild_pages();
+                rt.state.rebuild_displayed();
+                Some(rt.state.panel_visible)
+            });
+            if redraw == Some(true) {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1281,6 +1356,24 @@ pub unsafe extern "system" fn panel_wnd_proc(
                 match hit {
                     HitTarget::Nav(idx) => {
                         rt.state.set_page(idx);
+                        if rt.state.active_page_id() == "__history__" {
+                            if let Some(dir) = rt.state.config_path.parent() {
+                                let ad = crate::archive::resolve_archive_dir(&rt.state.config.archive, dir);
+                                let off = (rt.state.config.monitor.utc_offset_hours * 3600.0) as i64;
+                                rt.state.analytics = Some(crate::archive::load_analytics(&ad, rt.state.history_period_days, off));
+                                rt.state.recompute_layout();
+                            }
+                        }
+                        Action::Repaint
+                    }
+                    HitTarget::HistoryPeriod(days) => {
+                        rt.state.history_period_days = days;
+                        if let Some(dir) = rt.state.config_path.parent() {
+                            let ad = crate::archive::resolve_archive_dir(&rt.state.config.archive, dir);
+                            let off = (rt.state.config.monitor.utc_offset_hours * 3600.0) as i64;
+                            rt.state.analytics = Some(crate::archive::load_analytics(&ad, days, off));
+                            rt.state.recompute_layout();
+                        }
                         Action::Repaint
                     }
                     HitTarget::Card(idx) => rt
@@ -1325,7 +1418,12 @@ pub unsafe extern "system" fn panel_wnd_proc(
                     HitTarget::HeaderBtn(HeaderButton::Close) => Action::Hide,
                     HitTarget::HeaderBtn(HeaderButton::Reload) => Action::Reload,
                     HitTarget::HeaderBtn(HeaderButton::Config) => {
-                        Action::EditConfig(rt.state.config_path.clone())
+                        if let Some(idx) = rt.state.pages.iter().position(|p| p.id == "__settings__") {
+                            rt.state.set_page(idx);
+                            Action::Repaint
+                        } else {
+                            Action::EditConfig(rt.state.config_path.clone())
+                        }
                     }
                     HitTarget::FooterBtn(FooterButton::Files) => {
                         Action::Launch(make_system_item("builtin:explorer"))

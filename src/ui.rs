@@ -93,6 +93,9 @@ pub enum HitTarget {
     WeatherPill,
     MatrixToggle,
     EmptySlot(usize, usize),
+    HistoryPeriod(usize),
+    HistoryDay(usize),
+    HistoryHour(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +159,16 @@ pub struct PanelLayout {
     pub usage_fleet_strip: Option<RectF>,
     pub usage_cards: Vec<(usize, RectF)>,
     pub session_cards: Vec<(usize, RectF)>,
+    pub history_active: bool,
+    pub history_period_rects: [(usize, RectF); 5],
+    pub history_kpi_rects: [RectF; 4],
+    pub history_daily_rect: Option<RectF>,
+    pub history_daily_bars: Vec<(usize, RectF)>,
+    pub history_hours_rect: Option<RectF>,
+    pub history_hour_bars: Vec<(usize, RectF)>,
+    pub history_accounts_rect: Option<RectF>,
+    pub history_workspaces_rect: Option<RectF>,
+    pub history_resets_rect: Option<RectF>,
     pub sections: Vec<SectionLayout>,
     pub cards: Vec<CardLayout>,
     pub footer_btns: [(FooterButton, RectF); 4],
@@ -215,6 +228,9 @@ pub struct AppState {
     /// `0` = AI done (emerald -> Sessions), `1` = reminder/task (amber -> Tasks), `2` = quota nudge (amber -> Limits).
     pub island_toast_kind: u8,
     pub last_panel_dims: (f32, f32),
+    pub history_period_days: usize,
+    pub analytics: Option<crate::archive::ArchiveAnalytics>,
+    last_displayed_key: (String, String),
 }
 
 /// Shared Dynamic Island geometry so renderer and click hit-testing always match to the pixel.
@@ -408,6 +424,9 @@ impl AppState {
             island_toast: None,
             island_toast_kind: 0,
             last_panel_dims: dims,
+            history_period_days: 30,
+            analytics: None,
+            last_displayed_key: (String::new(), String::new()),
         };
         s.rebuild_pages();
         if s.active_page >= s.pages.len() {
@@ -518,6 +537,16 @@ impl AppState {
                     icon: "chat".to_string(),
                     accent: "#38BDF8".to_string(),
                     items: Vec::new(),
+                });
+            }
+            if p.id == "tokengauge" {
+                pages.push(VirtualPage {
+                    id: "__history__".to_string(),
+                    title: "History".to_string(),
+                    subtitle: "AI token analytics, quota reset history & archive controls".to_string(),
+                    icon: "chart".to_string(),
+                    accent: "#10B981".to_string(),
+                    items: self.build_archive_items(),
                 });
             }
         }
@@ -869,9 +898,34 @@ impl AppState {
         push("Trim RAM on Hide", format!("Status: {} · Shrinks idle WS", onoff(g.trim_ram_on_hide)), "trim_ram_on_hide", onoff(g.trim_ram_on_hide), acc(g.trim_ram_on_hide), "Appearance & Behavior");
         push("Index Store (UWP)", format!("Status: {} · Rescans apps", onoff(g.scan_uwp_apps)), "scan_uwp_apps", onoff(g.scan_uwp_apps), acc(g.scan_uwp_apps), "Appearance & Behavior");
         push("Edit config.toml", "Open full config in editor".into(), "edit_config", "CF", "#F59E0B", "Appearance & Behavior");
+        push(
+            "History & Archive",
+            "Analytics, token charts & retention controls".into(),
+            "nav:__history__",
+            "HI",
+            "#10B981",
+            "Appearance & Behavior",
+        );
+        v
+    }
 
-        // Data & Daily Archive
+    fn build_archive_items(&self) -> Vec<ItemConfig> {
         let ac = &self.config.archive;
+        let onoff = |b: bool| if b { "ON" } else { "OFF" };
+        let acc = |b: bool| if b { "#22C55E" } else { "#64748B" };
+        let mut v = Vec::new();
+        let mut push = |name: &str, sub: String, key: &str, badge: &str, color: &str, sec: &str| {
+            let mut it = action_item(
+                name.to_string(),
+                sub,
+                format!("action:cfg:{key}"),
+                badge,
+                color,
+                false,
+            );
+            it.section = sec.to_string();
+            v.push(it);
+        };
         let arch_dir = crate::archive::resolve_archive_dir(
             ac,
             self.config_path.parent().unwrap_or_else(|| std::path::Path::new(".")),
@@ -882,7 +936,7 @@ impl AppState {
             "archive_enabled",
             onoff(ac.enabled),
             acc(ac.enabled),
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         let mode_lbl = match ac.chat_mode.as_str() {
             "raw" => "Raw (lossless)",
@@ -895,7 +949,7 @@ impl AppState {
             "archive_chat_mode",
             match ac.chat_mode.as_str() { "raw" => "RW", "metadata" => "MD", _ => "CP" },
             "#38BDF8",
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         push(
             "Keep Chats For",
@@ -903,7 +957,7 @@ impl AppState {
             "archive_retention_days",
             &crate::archive::fmt_retention_short(ac.retention_days),
             if ac.retention_days == 0 { "#22C55E" } else { "#F59E0B" },
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         push(
             "Keep Ledgers For",
@@ -911,7 +965,7 @@ impl AppState {
             "archive_ledger_days",
             &crate::archive::fmt_retention_short(ac.ledger_retention_days),
             if ac.ledger_retention_days == 0 { "#22C55E" } else { "#38BDF8" },
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         let int_lbl = if ac.interval_mins >= 60 {
             format!("{}h", ac.interval_mins / 60)
@@ -924,7 +978,7 @@ impl AppState {
             "archive_interval_mins",
             &int_lbl,
             "#60A5FA",
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         let cmp_lbl = if ac.compress_after_days == 0 {
             "Off".to_string()
@@ -937,7 +991,7 @@ impl AppState {
             "archive_compress_days",
             &crate::archive::fmt_retention_short(ac.compress_after_days),
             if ac.compress_after_days > 0 { "#A78BFA" } else { "#64748B" },
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         push(
             "Full AG Transcripts",
@@ -945,7 +999,7 @@ impl AppState {
             "archive_full_ag",
             onoff(ac.include_full_transcripts),
             acc(ac.include_full_transcripts),
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         let running = crate::archive::is_running();
         let (last_ep, last_cnt, last_pruned) = crate::archive::last_run_info();
@@ -963,7 +1017,7 @@ impl AppState {
             "archive_now",
             if running { "ST" } else { "SV" },
             if running { "#EF4444" } else { "#10B981" },
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         push(
             "Prune Expired Now",
@@ -971,7 +1025,7 @@ impl AppState {
             "archive_prune",
             "PR",
             "#F97316",
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         push(
             "Open Archive Folder",
@@ -979,7 +1033,7 @@ impl AppState {
             "archive_open",
             "FD",
             "#F59E0B",
-            "Data & Archive",
+            "Archive & Retention Controls",
         );
         v
     }
@@ -1444,7 +1498,12 @@ impl AppState {
         } else {
             None
         };
-        self.scroll_y = 0.0;
+        let view_key = (self.active_page_id().to_string(), q.clone());
+        let same_view = view_key == self.last_displayed_key;
+        self.last_displayed_key = view_key;
+        if !same_view {
+            self.scroll_y = 0.0;
+        }
         self.recompute_layout();
     }
 
@@ -1526,6 +1585,16 @@ impl AppState {
         let mut usage_cards = Vec::new();
         let mut session_cards = Vec::new();
         let mut usage_fleet_strip: Option<RectF> = None;
+        let mut history_active = false;
+        let mut history_period_rects = [(0usize, RectF::default()); 5];
+        let mut history_kpi_rects = [RectF::default(); 4];
+        let mut history_daily_rect: Option<RectF> = None;
+        let mut history_daily_bars: Vec<(usize, RectF)> = Vec::new();
+        let mut history_hours_rect: Option<RectF> = None;
+        let mut history_hour_bars: Vec<(usize, RectF)> = Vec::new();
+        let mut history_accounts_rect: Option<RectF> = None;
+        let mut history_workspaces_rect: Option<RectF> = None;
+        let mut history_resets_rect: Option<RectF> = None;
         let mut cur_y = CONTENT_PAD_TOP;
         let searching = !self.search_query.trim().is_empty();
         let mut page_banner: Option<(String, RectF)> = None;
@@ -1647,6 +1716,66 @@ impl AppState {
                         cur_y += (urows as f32) * (ucard_h + 6.0) + 8.0;
                     }
                 }
+            } else if active_id == "__history__" {
+                history_active = true;
+                let left = content_rect.x + CONTENT_PAD_X;
+                let periods = [7usize, 30, 90, 365, 0];
+                let pw = 56.0;
+                let pgap = 6.0;
+                for (i, &d) in periods.iter().enumerate() {
+                    history_period_rects[i] = (d, RectF::new(left + (i as f32) * (pw + pgap), cur_y, pw, 26.0));
+                }
+                cur_y += 36.0;
+
+                // 4 KPI cards
+                let kgap = 10.0;
+                let kw = ((avail_w - kgap * 3.0) / 4.0).max(110.0);
+                for i in 0..4 {
+                    history_kpi_rects[i] = RectF::new(left + (i as f32) * (kw + kgap), cur_y, kw, 58.0);
+                }
+                cur_y += 68.0;
+
+                // Daily token burn bar chart
+                let dr = RectF::new(left, cur_y, avail_w, 134.0);
+                history_daily_rect = Some(dr);
+                if let Some(a) = &self.analytics {
+                    if !a.days.is_empty() {
+                        let plot_x = dr.x + 14.0;
+                        let plot_w = (dr.w - 28.0).max(40.0);
+                        let plot_y = dr.y + 30.0;
+                        let plot_h = dr.h - 50.0;
+                        let n = a.days.len();
+                        let step = plot_w / n as f32;
+                        let bw = (step - 3.0).clamp(4.0, 26.0);
+                        for i in 0..n {
+                            let bx = plot_x + (i as f32) * step + (step - bw) * 0.5;
+                            history_daily_bars.push((i, RectF::new(bx, plot_y, bw, plot_h)));
+                        }
+                    }
+                }
+                cur_y += 144.0;
+
+                // Two-column row: Peak Local Hours | Usage by Account
+                let cgap = 10.0;
+                let half_w = ((avail_w - cgap) * 0.5).max(180.0);
+                let hr_r = RectF::new(left, cur_y, half_w, 158.0);
+                history_hours_rect = Some(hr_r);
+                let h_px = hr_r.x + 12.0;
+                let h_pw = (hr_r.w - 24.0).max(48.0);
+                let h_step = h_pw / 24.0;
+                for h in 0..24 {
+                    history_hour_bars.push((
+                        h,
+                        RectF::new(h_px + (h as f32) * h_step, hr_r.y + 30.0, h_step, hr_r.h - 50.0),
+                    ));
+                }
+                history_accounts_rect = Some(RectF::new(left + half_w + cgap, cur_y, half_w, 158.0));
+                cur_y += 168.0;
+
+                // Two-column row: Top Workspaces | Quota Reset History
+                history_workspaces_rect = Some(RectF::new(left, cur_y, half_w, 148.0));
+                history_resets_rect = Some(RectF::new(left + half_w + cgap, cur_y, half_w, 148.0));
+                cur_y += 158.0;
             } else if active_id == "__sessions__" {
                 if let Some(snap) = &self.usage {
                     if self.config.general.show_today_sessions && !snap.today_sessions.is_empty() {
@@ -1844,6 +1973,16 @@ impl AppState {
             usage_fleet_strip,
             usage_cards,
             session_cards,
+            history_active,
+            history_period_rects,
+            history_kpi_rects,
+            history_daily_rect,
+            history_daily_bars,
+            history_hours_rect,
+            history_hour_bars,
+            history_accounts_rect,
+            history_workspaces_rect,
+            history_resets_rect,
             sections,
             cards,
             footer_btns: footer_arr,
@@ -1900,6 +2039,23 @@ impl AppState {
             if let Some(tr) = self.layout.matrix_toggle_rect {
                 if lx >= tr.x && lx <= tr.right() && cy >= tr.y && cy <= tr.bottom() {
                     return HitTarget::MatrixToggle;
+                }
+            }
+            if self.layout.history_active {
+                for &(days, pr) in &self.layout.history_period_rects {
+                    if lx >= pr.x && lx <= pr.right() && cy >= pr.y && cy <= pr.bottom() {
+                        return HitTarget::HistoryPeriod(days);
+                    }
+                }
+                for &(i, br) in &self.layout.history_daily_bars {
+                    if lx >= br.x && lx <= br.right() && cy >= br.y && cy <= br.bottom() {
+                        return HitTarget::HistoryDay(i);
+                    }
+                }
+                for &(h, br) in &self.layout.history_hour_bars {
+                    if lx >= br.x && lx <= br.right() && cy >= br.y && cy <= br.bottom() {
+                        return HitTarget::HistoryHour(h);
+                    }
                 }
             }
             for (uidx, urect) in &self.layout.usage_cards {
