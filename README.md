@@ -8,15 +8,20 @@
 An ultra-lightweight native **Rust** Windows Start Menu, **Dynamic Island**, and **desktop AI token management**, zero WebView2, zero Electron.
 
 ## Why LaunchDeck?
-- **Native Win32 + Direct2D/DirectWrite**: Pure software rendering with zero GPU driver context overhead and zero browser runtime (`~1.0 MB` single `.exe`).
+- **Native Win32 + Direct2D/DirectWrite**: Pure software rendering with zero GPU driver context overhead and zero browser runtime (`~1.5 MB` single `.exe`).
 - **0.00% idle CPU**: Event-driven `GetMessageW` loop with zero background polling loops or resting timers.
 - **Tiny memory footprint**: Releases panel surfaces and icon cache on hide and trims the idle working set (`trim_ram_on_hide = true`).
 - **Unified Glossy Obsidian UI & 6 Themes**: *Obsidian (Default)*, *OLED Black*, *Frosted Glass*, *Midnight*, *Slate*, and *Light* — matching specular glass highlights across both the Island and main panel.
-- **Built-in Clock, Spotify/Media & Opt-in Weather**:
+- **Built-in Clock, Spotify/Media, News & Opt-in Weather**:
   - **Live Clock & Date** (`show_clock`, `clock_24h`, `show_date`, `clock_show_seconds`): minute-aligned `GetLocalTime` timer (`0%` idle CPU) in the Island & panel header.
   - **Spotify & Media Controls** (`show_media`): zero-crate window-title detection for Spotify, YouTube / YouTube Music, and VLC with clickable **⏮ / ⏯ / ⏭** buttons directly inside the expanded Dynamic Island (uses standard `VK_MEDIA_*` keys).
+  - **Opt-in News Ticker** (`show_news = false` default): scrolling RSS/Atom marquee headlines with `1/N` counter and click-to-open inside the Dynamic Island.
   - **Opt-in Weather** (`show_weather = false` default): keyless **Open-Meteo** HTTPS via native Windows `winhttp.dll` (`weather_city`, `weather_lat`/`lon`, `weather_unit`, `weather_refresh_mins`). Zero network calls while disabled or without a city.
-- **One-Click Settings Page**: Dedicated **Settings** tab in the sidebar to toggle/cycle Clock, Media, Weather, Units, AI Limit LEDs, Theme, Pill/Notch style, Dots/Rings, Monitor, Animation, Clipboard History, RAM trim, and UWP indexing — saves instantly to `config.toml`.
+- **Tasks, Quick Capture & Quota Renewal Alerts**: Dedicated **Tasks** tab for To-Do items, Notes, and timed Reminders (`reminders.tsv`), DPI-locked `+` Quick Tasks bubble beside the Island, and automatic before-reset nudges (`7D` at `2d/1d/6h/1h`, `5H <30%`).
+- **Today's Sessions & AI Completion Toasts**: Dedicated **Sessions** tab listing active AI agent chats since midnight, plus OS-event (`FindFirstChangeNotificationW`) iPhone-style Dynamic Island completion toasts (`CL`/`CX`/`A1`–`A4`/`DA`).
+- **History Analytics & Daily Archiver** (`[archive] enabled = false` default): Dedicated **History** tab with `7D | 30D | 90D | 1Y | All` filters, KPI cards, Daily Token Burn chart, Peak Local Hours histogram, Account & Workspace breakdowns, Quota Reset History, streaming compact/raw/metadata backup, secret-prefix redaction, `tar.gz` closed-month compression, retention/process controls (`30d`–`5y` / `Forever`, cancel, prune), and headless `--archive-now`.
+- **Drag-and-Drop & Framed Matrix Grid**: Reorder tiles directly on **Pinned** or any custom page, drag tiles onto sidebar pages to move/pin, right-click to move across sections/pages, or flip any page to **`⊞ Matrix`** mode for free `(row, col)` placement and direct swapping.
+- **Live Monitor DPI & One-Click Settings**: Per-monitor live `GetDpiForMonitor` scaling (prevents shrink/mismatch after external display switches) and a built-in **Settings** tab (also opened directly from the top-right sliders icon) that saves instantly to `config.toml`.
 - **Floating Dynamic Island & Flush Notch Dock** (`island_style = "pill" | "notch"`, `island_indicator = "dots" | "rings"`): Compact obsidian capsule with smooth `180 ms` single-DIB ease-out hover morphing, hover-out grace, live `G` (Gemini) / `C` (Claude/GPT) pool splits, multi-monitor placement (`primary`, `cursor`, `index:N`), and fullscreen auto-hide (`Alt+Space` still opens).
 - **12 Standard Tool Groups** (`hide_missing = true`) + scrollable auto-compacting sidebar: *Tools, Limits, Dev, Research, Office, Web & Comms, System, Design & Media, Data & API, Security, Games, Utilities*.
 - **Quick Productivity Modules (Zero Polling)**:
